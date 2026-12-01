@@ -738,8 +738,12 @@ case "${1:-}" in
     key="$(boot_id):$PPID:${started:-0}"
     loaded_file="$STATE_DIR/plugin-loaded.json"
     mkdir -p "$STATE_DIR"
-    known="{}"
-    [ -f "$loaded_file" ] && known=$(jq -c 'if type == "object" then . else {} end' "$loaded_file" 2>/dev/null || echo "{}")
+    # An empty or broken file counts as no records: jq prints nothing for
+    # an empty file, and an empty $known used to stick for good, since
+    # every later step read it back as empty too.
+    known=""
+    [ -f "$loaded_file" ] && known=$(jq -c 'if type == "object" then . else {} end' "$loaded_file" 2>/dev/null || true)
+    [ -n "$known" ] || known="{}"
     # Drop records of shell processes that are gone.
     boot=$(boot_id)
     for k in $(jq -r 'keys[]' <<<"$known"); do
@@ -750,7 +754,10 @@ case "${1:-}" in
     if ! jq -e --arg k "$key" 'has($k)' <<<"$known" >/dev/null; then
       known=$(jq -c --arg k "$key" --arg c "$code" --arg v "$version" '.[$k] = {code: $c, version: $v}' <<<"$known")
     fi
-    printf '%s\n' "$known" > "$loaded_file"
+    # Write a whole file in place of the old one, so a call that reads it
+    # at the same moment (two widgets, or the shell and a test) never sees
+    # it empty.
+    printf '%s\n' "$known" > "$loaded_file.$$" && mv -f "$loaded_file.$$" "$loaded_file"
     jq -cn --arg v "$version" --arg c "$code" --argjson l "$(jq -c --arg k "$key" '.[$k]' <<<"$known")" \
       '{version: $v, code: $c, loadedVersion: $l.version, loadedCode: $l.code}'
     ;;

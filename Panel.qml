@@ -720,7 +720,9 @@ Panel {
             text: {
               var h = footer.host
               if (!h) return ""
-              var t = "CLI " + h.cliVersion
+              // The plugin version the running shell loaded, which is what
+              // this panel is; a newer copy on disk shows above, with restart.
+              var t = (h.loadedVersion ? "Plugin " + h.loadedVersion + " · " : "") + "CLI " + h.cliVersion
               if (h.cliInstall === "checkout") t += " · source checkout"
               if (h.cliInstall === "homebrew") t += " · Homebrew"
               if (h.updateAvailable) t += " · <font color=\"" + root.amber + "\">" + h.latestVersion + " available</font>"

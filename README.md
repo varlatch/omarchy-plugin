@@ -77,9 +77,9 @@ the CLI revokes the credential it replaces only after the new one is
 verified and saved, so a cancelled or failed browser sign-in never signs you
 out.
 
-The panel's footer shows the CLI version. With `checkUpdates` on, it also
-shows when a newer release is out, with **notes** and, when the plugin can
-replace your CLI, **update**. A new release also triggers one notification,
+The panel's footer shows the plugin's version and the CLI's. With
+`checkUpdates` on, it also shows when a newer CLI release is out, with
+**notes** and, when the plugin can replace your CLI, **update**. A new release also triggers one notification,
 and an **Update CLI** row appears in the menu.
 
 **update** opens a terminal and runs `varlatch self-update`, using `sudo`
