@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **A session close to expiry shows amber in the panel**, like the bar
+  icon. Before, its row used a faded red that was hard to tell from an
+  expired session. Red in the panel now means only an expired session or a
+  verify that did not pass.
+
 ## 0.6.0 (2026-11-25)
 
 Ready for Varlatch 0.50.0, whose CLI is a native program instead of a file
