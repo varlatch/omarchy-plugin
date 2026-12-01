@@ -34,6 +34,9 @@ The Varlatch mark, icon only, with its state told by color:
 - **red:** signed out, or a credential has expired
 - **red, dimmed:** the `varlatch` CLI is missing or too old
 
+Session rows in the panel use the same colors: green when live, amber when
+close to expiry, red when expired.
+
 A left click opens a panel under the widget with one row per session: a
 live countdown, **renew** (or **log in** once expired), and **⋯** for the
 row's other actions: **copy address**, **other device**, **log out**, and

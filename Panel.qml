@@ -27,6 +27,8 @@ Panel {
   readonly property color fg: bar ? bar.foreground : Color.foreground
   readonly property color dim: Qt.darker(fg, 1.55)
   readonly property color urgent: bar ? bar.urgent : Color.urgent
+  // Close to expiry, same amber as the bar icon. Red stays for expired.
+  readonly property color amber: "#e0993e"
   readonly property string fontFamily: bar ? bar.fontFamily : Style.font.family
 
   // Live countdowns while open.
@@ -392,7 +394,10 @@ Panel {
             width: mainColumn.width
             spacing: Style.space(4)
 
-            readonly property bool bad: modelData.expired === true || modelData.state === "warning"
+            // Red: expired, or a verify that did not pass. Amber: expiring.
+            readonly property bool bad: modelData.expired === true
+              || (modelData.probe !== undefined && modelData.probe !== null && modelData.probe.state !== "valid")
+            readonly property bool expiring: !bad && modelData.state === "warning"
             readonly property bool expanded: root.expandedServer === modelData.server
 
             Item {
@@ -406,7 +411,7 @@ Panel {
                 anchors.left: parent.left
                 anchors.verticalCenter: parent.verticalCenter
                 color: sessionRow.modelData.expired === true ? root.urgent
-                  : sessionRow.modelData.state === "warning" ? Qt.alpha(root.urgent, 0.75)
+                  : sessionRow.modelData.state === "warning" ? root.amber
                   : "#7bc96f"
               }
 
@@ -448,8 +453,9 @@ Panel {
                       : " · server unreachable"
                     return base
                   }
-                  color: sessionRow.bad || (sessionRow.modelData.probe && sessionRow.modelData.probe.state !== "valid")
-                    ? root.urgent : root.dim
+                  color: sessionRow.bad ? root.urgent
+                    : sessionRow.expiring ? root.amber
+                    : root.dim
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.caption
                 }
@@ -682,7 +688,7 @@ Panel {
               && root.hostWidget.installedVersion !== root.hostWidget.loadedVersion
               ? "Varlatch for Omarchy " + root.hostWidget.installedVersion + " is installed"
               : "A newer copy of this widget is installed"
-            color: "#e0993e"
+            color: root.amber
             font.family: root.fontFamily
             font.pixelSize: Style.font.caption
           }
@@ -717,7 +723,7 @@ Panel {
               var t = "CLI " + h.cliVersion
               if (h.cliInstall === "checkout") t += " · source checkout"
               if (h.cliInstall === "homebrew") t += " · Homebrew"
-              if (h.updateAvailable) t += " · <font color=\"#e0993e\">" + h.latestVersion + " available</font>"
+              if (h.updateAvailable) t += " · <font color=\"" + root.amber + "\">" + h.latestVersion + " available</font>"
               return t
             }
             color: root.dim
