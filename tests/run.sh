@@ -402,6 +402,16 @@ check "a new shell process records what is on disk now" \
 info >/dev/null
 check "the next call drops records of exited processes" \
   "[ \"\$(jq 'length' '$S/plugin-loaded.json')\" -eq 1 ]" "$(cat "$S/plugin-loaded.json" 2>/dev/null)"
+: > "$S/plugin-loaded.json"
+# shellcheck disable=SC2034 # read by check
+emptied=$(info)
+check "an empty record file counts as none: plugin-info answers again" \
+  "jq -e '.loadedCode == .code and (.loadedVersion | length > 0)' <<<'$emptied' >/dev/null" "$emptied"
+echo 'not json' > "$S/plugin-loaded.json"
+# shellcheck disable=SC2034 # read by check
+garbled=$(info)
+check "a broken record file counts as none" \
+  "jq -e '.loadedCode == .code' <<<'$garbled' >/dev/null && jq -e 'type == \"object\"' '$S/plugin-loaded.json' >/dev/null" "$garbled"
 : > "$T/calls.log"; FAKE_CHOICE=restart "$H" notify-plugin-update 9.9.9
 check "notification offers Restart now and restarts the shell" \
   "calls | grep -q -- '-A restart=Restart now --wait Varlatch Varlatch for Omarchy 9.9.9 is installed' && calls | grep -q '^omarchy restart shell'"

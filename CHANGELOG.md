@@ -6,6 +6,12 @@
   icon. Before, its row used a faded red that was hard to tell from an
   expired session. Red in the panel now means only an expired session or a
   verify that did not pass.
+- **The panel's footer shows the plugin's version** next to the CLI's,
+  as `Plugin 0.6.0 · CLI 0.54.1`: the version the running shell loaded.
+- **Fix: the plugin could stop telling when it was updated.** Once its
+  record of what the shell had loaded was left empty, every later check
+  failed, so neither "restart to load" nor the new footer version showed.
+  An empty or broken record now counts as none, and it is written whole.
 
 ## 0.6.0 (2026-11-25)
 
