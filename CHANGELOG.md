@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.1 (2026-12-01)
 
 - **A session close to expiry shows amber in the panel**, like the bar
   icon. Before, its row used a faded red that was hard to tell from an
