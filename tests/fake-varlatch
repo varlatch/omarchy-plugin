@@ -14,12 +14,46 @@
 # `unset` keep the choices in $HOME/browser-settings.json, and `open` reads
 # the link from stdin, records it in $HOME/opened.log and answers
 # FAKE_OPENED (chosen, system, fallback or none).
+#
+# `session` (ADR-0074, remote renewal) exists from version 0.59.0: `help
+# session` says so, and the commands change the server's remoteRenewal in
+# $HOME/status.json as the CLI's journal would. `renew --remote` answers
+# FAKE_RENEW (approve, deny, expire, cancelled, refuse-blocked,
+# refuse-cooldown, lapsed, chain-ended, not-enrolled, pending, unreachable,
+# crash, hang) after FAKE_RENEW_SLEEP seconds; `--cancel` cancels a pending
+# one. `remote-renewal enable --no-wait` answers FAKE_ENABLE (pending,
+# confirmed, already-enrolled, a refusal reason, blocked, too-old), then
+# `enable` waits and answers FAKE_CONFIRM (confirmed, expired, hang).
+# `cleanup` ends pending chain ends, or with FAKE_CLEANUP_LEFT cannot (69).
+# FAKE_AGENT_RUN refuses the group as inside an agent-safe run (78), and
+# FAKE_NO_CANCEL leaves --cancel out of the help.
 echo "cli $*" >> "$HOME/calls.log"
 [ -n "${FAKE_TAG:-}" ] && echo "tag $FAKE_TAG" >> "$HOME/calls.log"
 [ -n "${FAKE_STDERR:-}" ] && echo "$FAKE_STDERR" >&2
 version=${FAKE_VERSION:-0.15.0}
 has_browser() { [ "$(printf '%s\n' 0.58.0 "$version" | sort -V | head -n1)" = 0.58.0 ]; }
 settings="$HOME/browser-settings.json"
+has_session() { [ "$(printf '%s\n' 0.59.0 "$version" | sort -V | head -n1)" = 0.59.0 ]; }
+# A server's remoteRenewal in $HOME/status.json, as the CLI's journal
+# changes it: rr_get <server> <jq filter>, rr_set <server> <jq update>.
+rr_get() { jq -r --arg s "$1" "[.servers[]? | select(.server == \$s) | .remoteRenewal // {} | $2] | first // empty" "$HOME/status.json" 2>/dev/null; }
+rr_set() {
+  [ -f "$HOME/status.json" ] || return 0
+  jq --arg s "$1" "(.servers[]? | select(.server == \$s) | .remoteRenewal) |= ((. // {enrolled: false, pending: null, lastOutcome: null, retryAfter: null, chainEndPending: false}) | $2)" \
+    "$HOME/status.json" > "$HOME/status.json.new" && mv "$HOME/status.json.new" "$HOME/status.json"
+}
+# One --json document, as `session renew --remote` prints it.
+renew_doc() { # <outcome> <url> <rule> <retryAfter> <message>
+  jq -n --arg s "$server" --arg o "$1" --arg u "$2" --arg r "$3" --arg ra "$4" --arg m "$5" \
+    '{version: 1, server: $s, outcome: $o, requestId: (if $u == "" then null else "rr_1" end), url: (if $u == "" then null else $u end),
+      expiresAt: null, credentialExpiresAt: null, rule: (if $r == "" then null else $r end),
+      retryAfter: (if $ra == "" then null else $ra end), message: $m}'
+}
+enroll_doc() { # <status> <url> <rule> <message>
+  jq -n --arg s "$server" --arg st "$1" --arg u "$2" --arg r "$3" --arg m "$4" \
+    '{version: 1, server: $s, status: $st, url: (if $u == "" then null else $u end),
+      expiresAt: (if $u == "" then null else "2099-01-01T00:10:00Z" end), rule: (if $r == "" then null else $r end), message: $m}'
+}
 case "${1:-}" in
   --version) echo "varlatch $version (migration 26)"; exit 0 ;;
   --help) echo "Usage: varlatch <command>"; exit 0 ;;
@@ -28,6 +62,19 @@ case "${1:-}" in
       echo "Usage:"
       echo "  varlatch browser list [--json]"
       echo "  varlatch browser open (--server <url> | --default | --system) (<url> | --url-stdin) [--json]"
+      exit 0
+    fi
+    if [ "${2:-}" = session ] && has_session; then
+      echo "Usage:"
+      if [ -n "${FAKE_NO_CANCEL:-}" ]; then
+        echo "  varlatch session renew --remote [--server <url>] [--wait] [--json]"
+      else
+        echo "  varlatch session renew --remote [--server <url>] [--wait] [--json]"
+        echo "  varlatch session renew --remote --cancel [--server <url>] [--json]"
+      fi
+      echo "  varlatch session remote-renewal enable [--server <url>] [--no-wait] [--json]"
+      echo "  varlatch session remote-renewal disable [--server <url>]"
+      echo "  varlatch session cleanup [--json]"
       exit 0
     fi
     echo "varlatch: no help for ${2:-}: not a command" >&2; exit 64 ;;
@@ -107,6 +154,97 @@ case "${1:-}" in
       exit 69
     fi
     cat "$HOME/status.json" 2>/dev/null || echo '{"version":1,"servers":[],"repo":null}'; exit 0 ;;
+  session)
+    has_session || { echo "Usage: varlatch <command>" >&2; exit 64; }
+    [ -n "${FAKE_AGENT_RUN:-}" ] && { echo "varlatch session: not inside agent-safe run ar_1: a session's remote renewal is the person's, at this machine. Nothing was read or sent." >&2; exit 78; }
+    shift
+    sub=${1:-}; shift
+    [ "$sub" = remote-renewal ] && { sub="rr-${1:-}"; shift; }
+    server=""; cancel=false; nowait=false
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --server) server=$2; shift ;;
+        --remote | --json | --wait) ;;
+        --cancel) cancel=true ;;
+        --no-wait) nowait=true ;;
+        *) echo "varlatch session: unknown option $1" >&2; exit 64 ;;
+      esac
+      shift
+    done
+    page="$server/me/renewals/rr_1"
+    case "$sub" in
+      renew)
+        if $cancel; then
+          if [ "$(rr_get "$server" '.pending != null')" = true ]; then
+            rr_set "$server" '.pending = null | .lastOutcome = "cancelled"'
+            renew_doc cancelled "$page" "" "" "The renewal request was cancelled."; exit 81
+          fi
+          # As from varlatch#559: nothing to cancel is exit 0, outcome none.
+          renew_doc none "" "" "" "No remote renewal request is outstanding: nothing to cancel."; exit 0
+        fi
+        outcome=${FAKE_RENEW:-approve}
+        [ "$outcome" = refuse-cooldown ] || [ "$outcome" = hang ] || [ "$outcome" = unreachable ] || [ "$outcome" = crash ] \
+          || [ "$outcome" = not-enrolled ] || rr_set "$server" ".pending = {requestedAt: \"2099-01-01T00:00:00Z\", expiresAt: \"2099-01-01T00:10:00Z\", url: \"$page\"}"
+        echo "renew-started $server" >> "$HOME/calls.log"
+        sleep "${FAKE_RENEW_SLEEP:-0}"
+        case "$outcome" in
+          approve) rr_set "$server" '.pending = null | .lastOutcome = "approved"'
+            renew_doc approved "$page" "" "" "Renewed session stored."; exit 0 ;;
+          deny) rr_set "$server" '.pending = null | .lastOutcome = "denied"'
+            renew_doc denied "$page" "" "" "The renewal request was denied."; exit 77 ;;
+          expire) rr_set "$server" '.pending = null | .lastOutcome = "expired"'
+            renew_doc expired "$page" "" "" "The renewal request expired before anyone answered it."; exit 80 ;;
+          cancelled) rr_set "$server" '.pending = null | .lastOutcome = "cancelled"'
+            renew_doc cancelled "$page" "" "" "The renewal request was cancelled."; exit 81 ;;
+          refuse-blocked) rr_set "$server" '.pending = null | .lastOutcome = "refused"'
+            renew_doc refused "" blocked "" "The server refused the renewal request (blocked)."; exit 79 ;;
+          refuse-cooldown) rr_set "$server" '.lastOutcome = "refused" | .retryAfter = "2099-01-01T01:00:00Z"'
+            renew_doc refused "" cooldown "2099-01-01T01:00:00Z" "The server refused the renewal request (cooldown)."; exit 79 ;;
+          lapsed) rr_set "$server" '.pending = null | .lastOutcome = "lapsed"'
+            renew_doc lapsed "" "" "" "The approved session expired before this machine used it."; exit 79 ;;
+          chain-ended) rr_set "$server" '.pending = null | .lastOutcome = "chain-ended"'
+            renew_doc chain-ended "" "" "" "This machine's session was ended."; exit 79 ;;
+          not-enrolled) renew_doc not-enrolled "" "" "" "This machine is not enrolled for remote renewal."; exit 79 ;;
+          pending) renew_doc pending "$page" "" "" "The renewal request is still waiting for approval."; exit 75 ;;
+          unreachable) renew_doc unreachable "" "" "" "The server cannot be reached; the request is kept."; exit 69 ;;
+          crash) echo "varlatch: the remote renewal journal could not be read (permission denied)" >&2
+            echo "  at line 1" >&2; exit 3 ;;
+          hang) rr_set "$server" ".pending = {requestedAt: \"2099-01-01T00:00:00Z\", expiresAt: \"2099-01-01T00:10:00Z\", url: \"$page\"}"
+            sleep 60; exit 75 ;;
+        esac ;;
+      rr-enable)
+        confirm="$server/me/renewal-enrollments/re_1"
+        if $nowait; then
+          case "${FAKE_ENABLE:-pending}" in
+            pending) enroll_doc pending "$confirm" "" "Confirm remote renewal for this machine with a passkey."; exit 0 ;;
+            confirmed) rr_set "$server" '.enrolled = true'; enroll_doc confirmed "" "" "Remote renewal is on."; exit 0 ;;
+            already-enrolled) enroll_doc already-enrolled "" "" "this machine is already enrolled"; exit 0 ;;
+            token-entry | oidc-entry | no-sign-in-method | chain-end-pending)
+              enroll_doc "$FAKE_ENABLE" "" "" "refused before sending"; exit 79 ;;
+            blocked) enroll_doc refused "" blocked "The server refused to enroll this machine (blocked)."; exit 79 ;;
+            too-old) enroll_doc refused "" "" "The server refused to enroll this machine (the server names no installation id (GET /v1/meta): it is too old for remote renewal)."; exit 79 ;;
+          esac
+        fi
+        echo "enable-waiting $server" >> "$HOME/calls.log"
+        sleep "${FAKE_CONFIRM_SLEEP:-0}"
+        case "${FAKE_CONFIRM:-confirmed}" in
+          confirmed) rr_set "$server" '.enrolled = true'; enroll_doc confirmed "" "" "Remote renewal is on."; exit 0 ;;
+          expired) enroll_doc expired "" "" "The enrollment expired before it was confirmed."; exit 80 ;;
+          hang) sleep 60; exit 0 ;;
+        esac ;;
+      rr-disable)
+        rr_set "$server" '.enrolled = false'
+        echo "Remote renewal is off for this machine's session on $server; pending requests are closed."; exit 0 ;;
+      cleanup)
+        if [ -n "${FAKE_CLEANUP_LEFT:-}" ]; then
+          echo '{"version":1,"servers":[{"server":"https://vl.example.com","chainEnds":[{"answer":"not-ended","liveUntil":null}],"renewal":null}]}'
+          exit 69
+        fi
+        jq '.servers[]?.remoteRenewal.chainEndPending = false' "$HOME/status.json" > "$HOME/status.json.new" && mv "$HOME/status.json.new" "$HOME/status.json"
+        echo '{"version":1,"servers":[{"server":"https://vl.example.com","chainEnds":[{"answer":"ended","liveUntil":null}],"renewal":null}]}'
+        exit 0 ;;
+    esac
+    exit 64 ;;
   logout) echo "Logged out."; exit 0 ;;
   login) ;;
   *) exit 64 ;;

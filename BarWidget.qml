@@ -7,7 +7,9 @@ import qs.Ui
 
 // Varlatch session disclosure. Everything shown here
 // comes from `varlatch status --json`, which reads local files only: the
-// widget never makes ambient authenticated calls with a stored credential.
+// widget never makes ambient authenticated calls with a stored credential,
+// except one remote renewal request (ADR-0074) per source credential for a
+// session the user enrolled for it, when that session is about to expire.
 // The one ambient network read is the opt-in release check (checkUpdates),
 // which is anonymous and cached by the helper.
 // Actions (login/renew, logout, verify with --probe) live in the panel,
@@ -68,6 +70,8 @@ BarWidget {
     // A sign-in whose process died without cleaning up would otherwise
     // stay on the panel; the helper forgets it.
     if (pendingLogin !== null) Quickshell.execDetached([menuHelper, "login-check"])
+    // Likewise a remote renewal step whose process is gone.
+    if (renewalRunning()) Quickshell.execDetached([menuHelper, "renewal-check"])
     if (statusProc.running) { _refreshQueued = true; return }
     statusProc.running = true
   }
@@ -158,6 +162,98 @@ BarWidget {
     && browserInfo.version === cliVersion && sessionState !== "unavailable" && sessionState !== "unsupported"
   function refreshBrowsers() { if (browserCapable) Quickshell.execDetached([menuHelper, "browser-info"]) }
 
+  // ---- Renewing a session from your phone (Varlatch ADR-0074). Whether
+  // the CLI has `session renew --remote` comes with version-info (asked once
+  // per CLI version). Where each server stands is its `remoteRenewal` in
+  // the status poll, which the CLI leaves out when there is nothing to
+  // report; the helper's renewal.json holds only what runs now and the last
+  // answer's words. Without the command, none of this shows.
+  property bool cliRemoteRenewal: false
+  // `session renew --remote --cancel`: Cancel shows only when help lists it.
+  property bool cliRenewalCancel: false
+  readonly property bool remoteRenewalCapable: cliRemoteRenewal
+    && sessionState !== "unavailable" && sessionState !== "unsupported"
+  property var renewalInfo: null
+  FileView {
+    id: renewalFile
+    path: Quickshell.env("HOME") + "/.local/state/varlatch-omarchy/renewal.json"
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: {
+      var doc = null
+      try { doc = JSON.parse(text()) } catch (e) {}
+      root.renewalInfo = doc && typeof doc === "object" && doc.servers && typeof doc.servers === "object" ? doc : null
+    }
+    onLoadFailed: root.renewalInfo = null
+  }
+  // A server's record in renewal.json: {run, result}, either may be missing.
+  function renewalOf(server) {
+    var r = renewalInfo ? renewalInfo.servers[server] : null
+    return r && typeof r === "object" ? r : ({})
+  }
+  function renewalRunning() {
+    if (!renewalInfo) return false
+    for (var k in renewalInfo.servers) {
+      var r = renewalInfo.servers[k]
+      if (r && r.run) return true
+    }
+    return false
+  }
+  // remoteRenewal as the CLI means a missing one: not enrolled, nothing
+  // pending, recorded or being ended.
+  function renewalFields(r) {
+    r = r && typeof r === "object" ? r : {}
+    return {
+      enrolled: r.enrolled === true,
+      pending: r.pending && typeof r.pending === "object" ? r.pending : null,
+      lastOutcome: typeof r.lastOutcome === "string" ? r.lastOutcome : null,
+      retryAfter: typeof r.retryAfter === "string" ? r.retryAfter : null,
+      chainEndPending: r.chainEndPending === true
+    }
+  }
+
+  // The automatic runs: `session renew --remote --wait` through the helper,
+  // which reads the conditions again and runs one step per server at a time.
+  // At start-up (the first poll that shows a server) a waiting request is
+  // seen through; otherwise once per source credential, when the session
+  // is expiring or expired less than 24 hours ago, the machine is enrolled
+  // and the CLI's journal records no answer for it. After any answer the
+  // journal has one, so nothing asks again on its own. These two maps only
+  // keep this widget from starting the helper again on every poll; they
+  // are forgotten with the widget, and the journal is the memory. A run
+  // record in renewal.json is not checked here: one left by a reboot or a
+  // killed helper would hide the start-up resume. The helper's per-server
+  // lock refuses a second run while one is live.
+  property var _renewSeen: ({})
+  property var _renewAsked: ({})
+  function considerRenewals(list, now) {
+    if (!remoteRenewalCapable) return
+    for (var i = 0; i < list.length; i++) {
+      var s = list[i]
+      var rr = s.remoteRenewal || renewalFields(null)
+      if (_renewSeen[s.server] !== true) {
+        _renewSeen[s.server] = true
+        if (rr.pending !== null) {
+          Quickshell.execDetached([menuHelper, "renew-remote", s.server, "--resume"])
+          continue
+        }
+      }
+      if (!rr.enrolled || rr.pending !== null || rr.lastOutcome !== null || rr.chainEndPending) continue
+      var due = s.state === "warning"
+      if (s.expired === true) {
+        var ms = now - Date.parse(s.expiresAt)
+        due = isFinite(ms) && ms <= 24 * 3600 * 1000
+      }
+      if (!due) continue
+      var key = s.server + "\n" + (s.credentialId || s.expiresAt || "")
+      if (_renewAsked[key] === true) continue
+      _renewAsked[key] = true
+      Quickshell.execDetached([menuHelper, "renew-remote", s.server, "--auto"])
+    }
+  }
+  onRemoteRenewalCapableChanged: if (remoteRenewalCapable) considerRenewals(servers, Date.now())
+
   // Device sign-in (login --start / --wait) arrived in CLI 0.14.0.
   readonly property bool deviceSignIn: {
     var parts = String(cliVersion).split("-")[0].split(".").map(function (n) { return parseInt(n, 10) })
@@ -188,6 +284,8 @@ BarWidget {
       root.updateAvailable = doc ? (doc.updateAvailable === true && root.latestVersion !== "") : false
       root.releaseUrl = doc ? doc.releaseUrl || "" : ""
       root.cliBrowser = doc ? doc.browser === true : false
+      root.cliRemoteRenewal = doc ? doc.remoteRenewal === true : false
+      root.cliRenewalCancel = doc ? doc.remoteRenewalCancel === true : false
       if (root._versionQueued) {
         var age = root._queuedMaxAge
         root._versionQueued = false
@@ -299,6 +397,7 @@ BarWidget {
     for (var i = 0; i < list.length; i++) {
       var s = list[i]
       s.state = classify(s, now)
+      s.remoteRenewal = renewalFields(s.remoteRenewal)
       if (s.state === "expired") worst = "expired"
       else if (s.state === "warning" && worst !== "expired") worst = "warning"
       if (s.state === "warning" || s.state === "expired") {
@@ -317,6 +416,7 @@ BarWidget {
     root.servers = list
     root.sessionState = worst
     root.errorDetail = ""
+    considerRenewals(list, now)
     // Keep the omarchy-menu submenu in step with session state (it no-ops
     // and skips the menu refresh when nothing changed).
     Quickshell.execDetached(root.syncMenuArgs())
@@ -502,7 +602,7 @@ BarWidget {
       panelLoader.item.pickerAll = true
     }
     function debugState(): string {
-      return JSON.stringify({ sessionState: root.sessionState, servers: root.servers, pendingLogin: root.pendingLogin, cliVersion: root.cliVersion, cliInstall: root.cliInstall, browserCapable: root.browserCapable, pickerServer: panelLoader.item ? panelLoader.item.pickerServer : "", pickerAll: panelLoader.item ? panelLoader.item.pickerAll : false, hiddenCount: root.hiddenPairs.length, avatarsChecked: panelLoader.item ? Object.keys(panelLoader.item.avatarOk).length : 0, latestVersion: root.latestVersion, updateAvailable: root.updateAvailable, errorDetail: root.errorDetail, opened: root.opened, hasPanel: !!panelLoader.item, connecting: panelLoader.item ? panelLoader.item.connecting : false, connectFocused: panelLoader.item ? panelLoader.item.connectFocused : false, expandedServer: panelLoader.item ? panelLoader.item.expandedServer : "", loadedVersion: root.loadedVersion, installedVersion: root.installedVersion, pluginUpdated: root.pluginUpdated })
+      return JSON.stringify({ sessionState: root.sessionState, servers: root.servers, pendingLogin: root.pendingLogin, cliVersion: root.cliVersion, cliInstall: root.cliInstall, browserCapable: root.browserCapable, pickerServer: panelLoader.item ? panelLoader.item.pickerServer : "", pickerAll: panelLoader.item ? panelLoader.item.pickerAll : false, hiddenCount: root.hiddenPairs.length, avatarsChecked: panelLoader.item ? Object.keys(panelLoader.item.avatarOk).length : 0, latestVersion: root.latestVersion, updateAvailable: root.updateAvailable, errorDetail: root.errorDetail, opened: root.opened, hasPanel: !!panelLoader.item, connecting: panelLoader.item ? panelLoader.item.connecting : false, connectFocused: panelLoader.item ? panelLoader.item.connectFocused : false, expandedServer: panelLoader.item ? panelLoader.item.expandedServer : "", loadedVersion: root.loadedVersion, installedVersion: root.installedVersion, pluginUpdated: root.pluginUpdated, remoteRenewalCapable: root.remoteRenewalCapable, renewalInfo: root.renewalInfo })
     }
   }
 
@@ -518,7 +618,8 @@ BarWidget {
     for (var i = 0; i < servers.length; i++) {
       var s = servers[i]
       lines.push(shortHost(s.server) + ": " + (s.state === "expired" ? "EXPIRED"
-        : s.expiresAt ? remainingText(s.expiresAt, now) : "no expiry recorded"))
+        : s.expiresAt ? remainingText(s.expiresAt, now) : "no expiry recorded")
+        + (remoteRenewalCapable && s.remoteRenewal && s.remoteRenewal.pending ? ", waiting for approval on another device" : ""))
     }
     if (updateAvailable) lines.push("CLI " + latestVersion + " available")
     if (pluginUpdated) lines.push("Restart the shell to load Varlatch for Omarchy " + (installedVersion || "update"))

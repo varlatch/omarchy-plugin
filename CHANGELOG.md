@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Renew a session from your phone** (Varlatch ADR-0074), with a CLI that
+  has `varlatch session renew --remote`. Turn **Remote renewal** on in a
+  row's **⋯** and confirm on your phone with a passkey. When the session is
+  about to expire, or expired less than 24 hours ago, the widget asks once:
+  the row says **Waiting for approval on another device**, opens the request
+  page in the server's browser profile on a click, and offers **cancel**.
+  After an answer it never asks again on its own: the row says what happened
+  in plain words and offers **ask on phone**, which waits for the time the
+  server gives before asking again. A request left waiting is seen through
+  when the widget starts. A sign-out still being finished on the server
+  shows, with **clean up now**. The menu has the same actions. With an older
+  CLI nothing changes.
 - **Open links in a chosen browser profile**, with a Varlatch CLI that has
   `varlatch browser`. Each server row shows where its links open: the
   profile's account picture, else its first letter on its color, or a

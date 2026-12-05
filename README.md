@@ -178,12 +178,52 @@ and approve. The widget collects the new credential, and as with a browser
 sign-in, the CLI revokes the credential it replaces only once the new one is
 saved. The code lasts 10 minutes. This needs Varlatch CLI 0.14.0 or newer.
 
+## Renew from your phone
+
+With a Varlatch CLI that has `varlatch session renew --remote` and a
+Varlatch server that supports it, a session you signed in to at this machine
+(in the browser, or with a code) can be renewed from another device, such as
+your phone, without signing in here again. Nothing of this shows with an
+older CLI.
+
+- **Turn it on** per session: **⋯** on its row, then **Remote renewal**
+  (the menu has **Remote renewal: on/off** too). The row then asks you to
+  confirm on your phone, with a passkey: click it, or **open page**, to open
+  that page in the browser profile chosen for the server. When the server
+  or the session cannot be enrolled (a session from a token or OIDC, one an
+  older CLI stored, an admin who blocked it, a server too old for it), the
+  reason shows under the switch.
+- **When the session is about to expire**, or expired less than 24 hours
+  ago, the widget asks once, on its own: the row says **Waiting for approval
+  on another device**, with **cancel**. Approve on the request page (your
+  server can send it to your phone; click the row to open it here). Once
+  approved, the CLI installs the renewed session.
+- **After an answer it never asks again on its own** for that session: the
+  row says what happened (denied, expired, cancelled, refused and why, or
+  that you need to sign in again) and offers **ask on phone**, which asks
+  again. When the server says when you may ask again, the button waits until
+  then and shows the time. **renew** still signs in at this machine.
+- A request left waiting when the widget starts is seen through.
+- **Finishing sign-out when the server is reachable**: after signing out or
+  in again while the server could not be reached, the CLI still has to end
+  the old session's renewals there. **clean up now** tries at once.
+
+The CLI does every step and keeps what was asked in its own journal. The
+plugin keeps only what is running now and the last answer's words in
+`~/.local/state/varlatch-omarchy/renewal.json`: no token, and the CLI's
+JSON never goes to a file (while a step runs, only its stderr does, in a
+temporary file readable by you only, removed after). See
+[Renewing from your phone](https://github.com/varlatch/varlatch/blob/main/docs/reference/passkeys-and-sessions.md#renewing-from-your-phone)
+in the Varlatch docs.
+
 ## Privacy
 
 The widget polls `varlatch status --json` on a timer, which reads local
 files only (`~/.config/varlatch/credentials.json` and repository-local
 state). It never uses a stored credential on its own; the only network
-requests are the ones you start with a click, and, with `checkUpdates` on,
+requests are the ones you start with a click, a remote renewal request
+once a session you enrolled for it is about to expire (see
+[Renew from your phone](#renew-from-your-phone)), and, with `checkUpdates` on,
 an anonymous check for the latest release, cached in
 `~/.local/state/varlatch-omarchy/update.json`. That check runs twice a day
 in the background, again when you open the panel and the last one is over
