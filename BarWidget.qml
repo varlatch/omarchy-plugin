@@ -34,7 +34,7 @@ BarWidget {
   readonly property var commandSetting: setting("varlatchCommand", "varlatch")
   readonly property string _runArgs: 'exec "$@"'
   readonly property string _runString: 'c=$1; shift; if [ -x "$c" ] && [ ! -d "$c" ]; then exec "$c" "$@"; fi; '
-    + 'read -rd "" -a w <<<"$c"; [ ${#w[@]} -gt 0 ] || w=(varlatch); exec "${w[@]}" "$@"'
+    + 'read -rd "" -a w <<<"$c" || true; [ ${#w[@]} -gt 0 ] || w=(varlatch); exec "${w[@]}" "$@"'
   function cliCommand(args) {
     var v = commandSetting
     if (v !== null && v !== undefined && typeof v === "object" && typeof v.length === "number") {

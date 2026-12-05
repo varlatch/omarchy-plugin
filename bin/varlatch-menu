@@ -560,6 +560,14 @@ listed_servers() {
 # kept, and only directories and installation IDs of the forms the CLI
 # allows. A local name or an account is identifying data: it stays in this
 # private file and the panel, never in a log or a notification.
+# One JSON object from stdin, else the fallback in $1 (empty, invalid,
+# several documents or a non-object all count as no answer).
+obj_or() {
+  local v
+  v=$(jq -cs 'if length == 1 and (.[0] | type) == "object" then .[0] else empty end' 2>/dev/null || true)
+  printf '%s\n' "${v:-$1}"
+}
+
 browser_refresh() {
   local key version list def servers=() s shown="{}" new old
   key=$(jq -r '.key // empty' "$BROWSER_FILE" 2>/dev/null || true)
@@ -569,11 +577,11 @@ browser_refresh() {
   def=$(run_cli browser show --default --json 2>/dev/null || true)
   mapfile -t servers < <(listed_servers)
   for s in "${servers[@]}"; do
-    shown=$(jq -c --arg s "$s" --argjson v "$(run_cli browser show --server "$s" --json 2>/dev/null | jq -c 'select(type == "object")' 2>/dev/null || echo null)" \
+    shown=$(jq -c --arg s "$s" --argjson v "$(run_cli browser show --server "$s" --json 2>/dev/null | obj_or null)" \
       '.[$s] = $v' <<<"$shown")
   done
-  new=$(jq -cn --arg k "$key" --arg v "$version" --argjson list "$(jq -c 'select(type == "object")' <<<"$list" 2>/dev/null || echo '{}')" \
-      --argjson def "$(jq -c 'select(type == "object")' <<<"$def" 2>/dev/null || echo null)" --argjson servers "$shown" '
+  new=$(jq -cn --arg k "$key" --arg v "$version" --argjson list "$(obj_or '{}' <<<"$list")" \
+      --argjson def "$(obj_or null <<<"$def")" --argjson servers "$shown" '
     def choice: if type == "object" and (.source | type) == "string" and (.install | type) == "string"
       then {source, install} + (if (.profile | type) == "string" then {profile} else {} end) + {app: (.app == true)}
       else null end;
@@ -845,7 +853,7 @@ case "${1:-}" in
     pid=$(jq -r '.pid' "$LOGIN_FILE")
     # --replace: another sign-in takes over, so the cancelled one stays quiet.
     if [ "${2:-}" = --replace ]; then
-      jq '.replaced = true' "$LOGIN_FILE" > "$LOGIN_FILE.tmp" && mv -f "$LOGIN_FILE.tmp" "$LOGIN_FILE"
+      jq '.replaced = true' "$LOGIN_FILE" | write_state "$LOGIN_FILE" || true
     fi
     kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
     ;;
