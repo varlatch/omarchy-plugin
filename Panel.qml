@@ -829,6 +829,16 @@ Panel {
       onCloseRequested: root.close()
       onTabRequested: function (direction) { root.switchPanel(direction) }
 
+      // The panel has a maximum height; past it (an open profile list, many
+      // servers) the content scrolls instead of spilling out of the frame.
+      Flickable {
+        id: mainFlick
+        anchors.fill: parent
+        contentWidth: width
+        contentHeight: mainColumn.implicitHeight
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+
       Column {
         id: mainColumn
         width: parent.width
@@ -1472,6 +1482,7 @@ Panel {
             }
           }
         }
+      }
       }
     }
   }
