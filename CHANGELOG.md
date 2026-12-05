@@ -1,5 +1,35 @@
 # Changelog
 
+## Unreleased
+
+- **Open links in a chosen browser profile**, with a Varlatch CLI that has
+  `varlatch browser`. Each row's **⋯** has **open in**: inherit the default,
+  the system's default browser, or one of your Chrome, Chromium, Edge or
+  Brave profiles, shown by local name, signed-in account and directory.
+  Beside a chosen profile, **app window** opens the server's own pages in a
+  window without tabs. **Default browser** in the panel sets the choice for
+  release notes and servers without their own. The menu has the same
+  choices. The CLI stores them, so its own sign-in follows them too.
+- Every dashboard, sign-in and release-notes link opens through
+  `varlatch browser open`. When the chosen browser cannot be used, the link
+  opens in the default browser and a notice says why. With an older CLI
+  nothing changes: links open with `xdg-open`.
+- A waiting sign-in also offers **open in default browser**, for when the
+  chosen profile has no passkey.
+- **The sign-in link stays out of files and command lines.** It carries a
+  one-time callback code. The plugin used to keep the CLI's sign-in output,
+  link included, in a temporary file, and passed the link to `jq` as an
+  argument. It now reads the output through a pipe and keeps the link in
+  memory and in its private pending sign-in state only. A failed sign-in's
+  notice no longer repeats the link.
+- **`varlatchCommand` never goes through a shell.** It is a JSON array of
+  the program and its arguments, or a string: one naming an existing
+  program as a whole is that program, and any other is split on spaces.
+  Quotes, `$`, `;` and `~` are plain characters now, so a path written with
+  `~` needs to be written in full. This applies everywhere the plugin runs
+  the CLI, the widget's status and verify included, and menu actions quote
+  every server address.
+
 ## 0.6.1 (2026-12-01)
 
 - **A session close to expiry shows amber in the panel**, like the bar

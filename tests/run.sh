@@ -100,7 +100,7 @@ EOF
   MENU="$T/.config/omarchy/extensions/omarchy-menu.jsonc"
   widget '{}'
   unset FAKE_VERSION FAKE_WAIT FAKE_CHOICE FAKE_LOGIN_RC FAKE_LOGIN_SLEEP FAKE_START_FAIL \
-    FAKE_LATEST FAKE_CURL_FAIL FAKE_SUMS_STATUS FAKE_SERVER_VERSION FAKE_STDERR FAKE_STATUS_FAIL FAKE_STATUS_SLEEP VARLATCH_SERVER
+    FAKE_OPENED FAKE_SET_FAIL FAKE_TAG FAKE_LATEST FAKE_CURL_FAIL FAKE_SUMS_STATUS FAKE_SERVER_VERSION FAKE_STDERR FAKE_STATUS_FAIL FAKE_STATUS_SLEEP VARLATCH_SERVER
 }
 
 # The widget's entry in shell.json: the fake CLI plus the given settings.
@@ -707,6 +707,173 @@ widget "{\"varlatchCommand\": \"$T/bin/varlatch\"}"
 FAKE_SUMS_STATUS=500 "$H" upgrade-cli 9.9.9 > "$T/out" 2>&1; rc=$?
 check "upgrade-cli treats a failed manifest fetch as a failure" \
   "[ $rc -ne 0 ] && grep -q 'could not fetch SHA256SUMS' '$T/out' && \"\$T/bin/varlatch\" --version | grep -q 9.9.8" "$(cat "$T/out")"
+
+# --------------------------------------------------------------------------
+section "varlatchCommand: an argument vector, never shell text"
+new_home
+session https://vl.example.com false
+widget "{\"varlatchCommand\": \"env FAKE_TAG=split $FAKE_CLI\"}"
+"$H" verify
+check "a string with arguments is split on whitespace" \
+  "calls | grep -qx 'tag split' && calls | grep -qx 'cli status --probe --json'" "$(calls)"
+"$H" sync-menu
+check "the menu reads status through the same command" "menu_has 'has(\"varlatch.session0\")'" "$(cat "$MENU" 2>/dev/null)"
+check "a command with arguments is the person's to update" "\"\$H\" version-info | jq -e '.install == \"custom\"' >/dev/null"
+: > "$T/calls.log"
+jq -n --arg cli "$FAKE_CLI" '{bar: {layout: {right: [{id: "varlatch", varlatchCommand: ["env", "FAKE_TAG=an array", $cli]}]}}}' \
+  > "$T/.config/omarchy/shell.json"
+"$H" verify
+check "a JSON array is the program and its arguments, as they are" "calls | grep -qx 'tag an array'" "$(calls)"
+mkdir -p "$T/my tools"; cp "$FAKE_CLI" "$T/my tools/varlatch"
+widget "{\"varlatchCommand\": \"$T/my tools/varlatch\"}"
+: > "$T/calls.log"; "$H" verify
+check "a string naming a program with a space in its path is that program" \
+  "calls | grep -qx 'cli status --probe --json'" "$(calls)"
+: > "$T/calls.log"; rm -f "$MENU"; "$H" sync-menu
+check "so is it in the menu's status read" "menu_has 'has(\"varlatch.session0\")'"
+jq -n --arg cli "$T/my tools/varlatch" '{bar: {layout: {right: [{id: "varlatch", varlatchCommand: [$cli]}]}}}' \
+  > "$T/.config/omarchy/shell.json"
+: > "$T/calls.log"; "$H" verify
+check "an array element with a space stays one argument" "calls | grep -qx 'cli status --probe --json'" "$(calls)"
+widget "{\"varlatchCommand\": \"$FAKE_CLI;touch $T/pwned \$(touch $T/pwned2)\"}"
+: > "$T/calls.log"; "$H" verify >/dev/null 2>&1 || true; "$H" sync-menu
+check "shell syntax in the command is plain characters: nothing runs" \
+  "[ ! -e '$T/pwned' ] && [ ! -e '$T/pwned2' ] && ! calls | grep -q 'cli status --probe'"
+widget '{}'
+# shellcheck disable=SC2016 # literal shell syntax, on purpose
+odd='https://vl.example.com/?a=$(touch '"$T"'/pwned3)&b=`touch '"$T"'/pwned4`;c'
+: > "$T/calls.log"
+"$H" logout "$odd"; "$H" login "$odd"; "$H" login-device "$odd"; "$H" web "$odd"; sleep 0.2
+check "a server address with shell syntax reaches the CLI as one argument" \
+  "calls | grep -qxF 'cli logout --server $odd' && calls | grep -qxF 'cli login --server $odd' \
+   && calls | grep -qxF 'cli login --server $odd --start --json' && calls | grep -qxF 'xdg-open $odd'" "$(calls)"
+check "and runs nothing" "[ ! -e '$T/pwned3' ] && [ ! -e '$T/pwned4' ]"
+jq --arg s "$odd" '.servers[0].server = $s' "$T/status.json" > "$T/s.json"; mv "$T/s.json" "$T/status.json"
+widget '{"showLocalhost": "on"}'; rm -f "$MENU"; "$H" sync-menu
+# shellcheck disable=SC2034 # read by check
+action=$(menu_json | jq -r '.["varlatch.renew0"].action')
+check "menu actions quote the address" \
+  "python3 -c 'import shlex, sys; assert shlex.split(sys.argv[1])[1:] == [\"login\", sys.argv[2]]' \"\$action\" \"\$odd\"" "$action"
+
+# --------------------------------------------------------------------------
+section "browser profiles (ADR-0073)"
+new_home
+session https://vl.example.com false
+B="$S/browser.json"
+check "an older CLI: no browser choice" "\"\$H\" version-info | jq -e '.browser == false' >/dev/null"
+"$H" sync-menu
+check "an older CLI: no Open in rows" "menu_has '[keys[] | select(startswith(\"varlatch.openin\"))] | length == 0'"
+: > "$T/calls.log"; "$H" web https://vl.example.com; sleep 0.2
+check "an older CLI: links open with xdg-open, as before" \
+  "calls | grep -qx 'xdg-open https://vl.example.com' && ! calls | grep -q 'cli browser'" "$(calls)"
+: > "$T/calls.log"; "$H" version-info >/dev/null; "$H" web https://vl.example.com
+check "the older CLI's answer is asked once" "! calls | grep -q 'cli help browser'" "$(calls)"
+export FAKE_VERSION=0.58.0
+: > "$T/calls.log"
+check "a CLI with browser: detected" "\"\$H\" version-info | jq -e '.browser == true' >/dev/null"
+check "its installations, profiles and choices are read" \
+  "jq -e '.capable and .version == \"0.58.0\" and (.installations | length == 2) and (.installations[0].profiles[1] == {directory: \"Profile 1\", localName: \"Jeremy\", account: \"work@example.com\"}) and .servers[\"https://vl.example.com\"].source == \"system\" and .default.source == \"system\"' '$B' >/dev/null" "$(cat "$B")"
+"$H" version-info >/dev/null; "$H" version-info >/dev/null
+check "asked once per CLI version" "[ \"\$(calls | grep -c 'cli help browser')\" -eq 1 ]" "$(calls)"
+: > "$T/calls.log"; "$H" web https://vl.example.com
+check "the dashboard opens through browser open --server, the link on stdin" \
+  "calls | grep -qx 'cli browser open --server https://vl.example.com --url-stdin --json' && grep -qx 'server https://vl.example.com https://vl.example.com' '$T/opened.log' && ! calls | grep -q xdg-open" "$(calls)"
+"$H" open-notes 0.58.1
+check "release notes open with --default" \
+  "grep -qx 'default  https://github.com/varlatch/varlatch/releases/tag/v0.58.1' '$T/opened.log'" "$(cat "$T/opened.log")"
+: > "$T/calls.log"; FAKE_CHOICE=notes "$H" notify-update 0.58.0 0.58.1 release
+check "the update notification's Release notes too" "calls | grep -q 'cli browser open --default --url-stdin --json'" "$(calls)"
+: > "$T/calls.log"; FAKE_OPENED=fallback "$H" web https://vl.example.com
+check "fallback: a short notice with the reason, never the link" \
+  "calls | grep notify-send | grep -q 'Opened in the default browser instead: the chosen profile is not there any more' && ! calls | grep notify-send | grep -q 'vl.example.com'" "$(calls)"
+: > "$T/calls.log"; FAKE_OPENED=none "$H" web https://vl.example.com || true
+check "none: the link could not be opened" \
+  "calls | grep -q -- '-u critical Varlatch The link could not be opened' && ! calls | grep -q xdg-open" "$(calls)"
+: > "$T/calls.log"; FAKE_OPENED=garbage "$H" web https://vl.example.com; sleep 0.2
+check "no answer from the CLI: the opener as before" "calls | grep -qx 'xdg-open https://vl.example.com'" "$(calls)"
+
+: > "$T/calls.log"; "$H" browser-choose --server https://vl.example.com chrome 'Profile 1'
+check "choose a profile: browser set --server with its directory" \
+  "calls | grep -qx 'cli browser set --server https://vl.example.com chrome --profile Profile 1' && jq -e '.servers[\"https://vl.example.com\"] == {install: \"chrome\", profile: \"Profile 1\"}' '$T/browser-settings.json' >/dev/null" "$(calls)"
+check "the cache follows" "jq -e '.servers[\"https://vl.example.com\"] | .source == \"server\" and .profile == \"Profile 1\" and .app == false' '$B' >/dev/null" "$(cat "$B")"
+check "menu: Open links in, the choice checked, the account told apart" \
+  "menu_has '(.[\"varlatch.openin0\"].description == \"Chrome · Jeremy · work@example.com (Profile 1)\") and (.[\"varlatch.openin0.i0p1\"] | .icon == \"\\uf00c\" and .label == \"Chrome · Jeremy · work@example.com (Profile 1)\") and (.[\"varlatch.openin0.i0p0\"].label == \"Chrome · Jeremy · me@example.com (Default)\") and (.[\"varlatch.openin0.inherit\"].icon == \"\\uf10c\") and .[\"varlatch.openin0.app\"].label == \"App window: off\"'" "$(menu_json | jq -c 'with_entries(select(.key | startswith("varlatch.openin")))')"
+check "menu: every row has a glyph" "menu_has '[to_entries[] | select(.key | startswith(\"varlatch\")) | .value.icon] | all(. != \"\")'"
+# shellcheck disable=SC2034 # read by check
+action=$(menu_json | jq -r '.["varlatch.openin0.i0p1"].action')
+check "menu: the profile row's action quotes its directory" \
+  "python3 -c 'import shlex, sys; assert shlex.split(sys.argv[1])[1:] == [\"browser-choose\", \"--server\", \"https://vl.example.com\", \"chrome\", \"Profile 1\"]' \"\$action\"" "$action"
+"$H" browser-app --server https://vl.example.com on
+check "app window on: set again with --app" "jq -e '.servers[\"https://vl.example.com\"].app == true' '$T/browser-settings.json' >/dev/null && menu_has '.[\"varlatch.openin0.app\"].label == \"App window: on\"'"
+"$H" browser-choose --server https://vl.example.com chrome Default
+check "another profile keeps the app window" \
+  "jq -e '.servers[\"https://vl.example.com\"] == {install: \"chrome\", profile: \"Default\", app: true}' '$T/browser-settings.json' >/dev/null" "$(cat "$T/browser-settings.json")"
+"$H" browser-choose --server https://vl.example.com system
+check "System default: set --server ... system, no app toggle" \
+  "jq -e '.servers[\"https://vl.example.com\"] == {install: \"system\"}' '$T/browser-settings.json' >/dev/null && menu_has '(.[\"varlatch.openin0.system\"].icon == \"\\uf00c\") and (has(\"varlatch.openin0.app\") | not)'"
+: > "$T/calls.log"; "$H" browser-choose --server https://vl.example.com inherit
+check "Inherit default: unset --server" \
+  "calls | grep -qx 'cli browser unset --server https://vl.example.com' && jq -e '.servers == {}' '$T/browser-settings.json' >/dev/null && menu_has '.[\"varlatch.openin0.inherit\"].icon == \"\\uf00c\"'"
+"$H" browser-choose --default chromium Default
+check "the default choice: set --default" \
+  "jq -e '.default == {install: \"chromium\", profile: \"Default\"}' '$T/browser-settings.json' >/dev/null && menu_has '(.[\"varlatch.openindefault\"].description | startswith(\"Chromium · Personal (Default)\")) and (.[\"varlatch.openin0\"].description == \"Inherit default: Chromium · Personal (Default)\")'" "$(menu_json | jq -c '.["varlatch.openindefault"], .["varlatch.openin0"]')"
+: > "$T/calls.log"; "$H" browser-choose --default system
+check "the default back to the system's: unset --default" \
+  "calls | grep -qx 'cli browser unset --default' && jq -e 'has(\"default\") | not' '$T/browser-settings.json' >/dev/null"
+: > "$T/calls.log"
+"$H" browser-choose --server https://vl.example.com chrome '../Default' && rc=0 || rc=$?
+"$H" browser-choose --server https://vl.example.com 'chrome --app' && rc2=0 || rc2=$?
+check "a directory or browser of another form is refused before the CLI" \
+  "[ $rc -eq 64 ] && [ $rc2 -eq 64 ] && ! calls | grep -q 'cli browser set'" "$(calls)"
+: > "$T/calls.log"; FAKE_SET_FAIL="chrome has no usable profile by that directory" "$H" browser-choose --server https://vl.example.com chrome 'Profile 9'
+check "a refused choice says why" "calls | grep -q 'Could not change the browser: varlatch browser set: chrome has no usable profile'" "$(calls)"
+jq -n '{version: 1, installations: [{install: "chrome", profiles: [{directory: "../x", localName: "a"}, {directory: "Profile 2", localName: "<b>b</b>", account: "x@example.com"}]}, {install: "evil;rm", profiles: []}]}' \
+  > "$T/browser-list.json"
+"$H" browser-info
+check "the cache keeps only directories and browsers of the CLI's forms" \
+  "jq -e '.installations == [{install: \"chrome\", profiles: [{directory: \"Profile 2\", localName: \"<b>b</b>\", account: \"x@example.com\"}]}]' '$B' >/dev/null" "$(cat "$B")"
+rm -f "$T/browser-list.json"; "$H" browser-info
+session https://vl.example.com false
+jq '.servers += [.servers[0] | .server = "https://two.example.com"]' "$T/status.json" > "$T/s.json"; mv "$T/s.json" "$T/status.json"
+"$H" sync-menu
+for _ in $(seq 1 50); do jq -e '.servers | has("https://two.example.com")' "$B" >/dev/null 2>&1 && break; sleep 0.1; done
+for _ in $(seq 1 50); do menu_has 'has("varlatch.openin1")' && break; sleep 0.1; done
+check "a new server's choice is read once, then the menu has it" \
+  "jq -e '.servers | has(\"https://two.example.com\")' '$B' >/dev/null && menu_has '(.[\"varlatch.openin1\"].label == \"Open two.example.com in\")'" "$(cat "$B")"
+export FAKE_VERSION=0.57.0
+"$H" version-info >/dev/null; "$H" sync-menu
+check "back to a CLI without browser: the choice hides again" \
+  "jq -e '.capable == false' '$B' >/dev/null && menu_has '[keys[] | select(startswith(\"varlatch.openin\"))] | length == 0'"
+export FAKE_VERSION=0.58.0
+"$H" version-info >/dev/null
+
+section "the sign-in link stays out of files and arguments (ADR-0073 Decision 11)"
+REAL_JQ=$(command -v jq)
+printf '#!/bin/sh\nprintf "%%s\\n" "jq $*" >> "$HOME/argv.log"\nexec "%s" "$@"\n' "$REAL_JQ" > "$T/stub/jq"; chmod +x "$T/stub/jq"
+mkdir -p "$T/tmp"; : > "$T/calls.log"; : > "$T/opened.log"
+TMPDIR="$T/tmp" FAKE_LOGIN_SLEEP=2 "$H" login https://vl.example.com & helper=$!
+check "the pending record has the link" "wait_for '.url | test(\"callback=\")'" "$(cat "$L" 2>/dev/null)"
+check "the pending record is yours only" "[ \"\$(stat -c %a '$L')\" = 600 ]"
+check "while it waits, no temporary file holds the link" \
+  "[ -z \"\$(grep -rl NONCE4711 '$T/tmp' 2>/dev/null)\" ] && [ -z \"\$(ls -A '$T/tmp')\" ]" "$(ls -A "$T/tmp")"
+TMPDIR="$T/tmp" "$H" login-open
+TMPDIR="$T/tmp" "$H" login-open --system
+check "open link: browser open --server, the link on stdin" \
+  "grep -q '^server https://vl.example.com https://vl.example.com/enroll?callback=.*NONCE4711' '$T/opened.log'" "$(cat "$T/opened.log")"
+check "open in default browser: browser open --system" \
+  "grep -q '^system  https://vl.example.com/enroll?callback=.*NONCE4711' '$T/opened.log'" "$(cat "$T/opened.log")"
+TMPDIR="$T/tmp" "$H" login https://vl.example.com
+check "a second log in opens the pending link again" "[ \"\$(grep -c NONCE4711 '$T/opened.log')\" -eq 3 ]"
+wait "$helper"
+TMPDIR="$T/tmp" FAKE_LOGIN_RC=1 FAKE_VERSION=0.58.0 FAKE_CHOICE='' "$H" login https://vl.example.com
+check "never in a process argument of the plugin's (the CLI, jq, notify-send)" \
+  "grep -q '^jq -Rs' '$T/argv.log' && ! grep -q NONCE4711 '$T/argv.log' && ! grep -q NONCE4711 '$T/calls.log'" "$(grep NONCE4711 "$T/argv.log" "$T/calls.log")"
+check "never in a file: no temporary log, nothing left but the private record" \
+  "[ -z \"\$(ls -A '$T/tmp')\" ] && [ -z \"\$(grep -rl NONCE4711 '$T' --exclude=opened.log)\" ]" "$(ls -A "$T/tmp"; grep -rl NONCE4711 "$T" --exclude=opened.log)"
+check "a failed sign-in's notice leaves the link out" \
+  "calls | grep -q 'Sign-in to vl.example.com failed: .*no passkey' && ! calls | grep -q enroll" "$(calls | grep failed)"
+rm -f "$T/stub/jq"
+unset FAKE_VERSION
 
 echo
 echo "$passed passed, $failed failed"
