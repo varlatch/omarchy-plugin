@@ -6,11 +6,100 @@
 # on a Node.js release without its security fixes; FAKE_STATUS_FAIL makes
 # `status` fail as an unreachable server does, and FAKE_STATUS_SLEEP makes it
 # take that many seconds.
+#
+# `browser` (ADR-0073) exists from version 0.58.0 (FAKE_VERSION=0.58.0):
+# `help browser` says so, `list` prints $HOME/browser-list.json (or two
+# Chrome profiles of the same local name, one with a picture, and a
+# Chromium one; FAKE_LIST_FAIL makes it fail), `set` and
+# `unset` keep the choices in $HOME/browser-settings.json, and `open` reads
+# the link from stdin, records it in $HOME/opened.log and answers
+# FAKE_OPENED (chosen, system, fallback or none).
 echo "cli $*" >> "$HOME/calls.log"
+[ -n "${FAKE_TAG:-}" ] && echo "tag $FAKE_TAG" >> "$HOME/calls.log"
 [ -n "${FAKE_STDERR:-}" ] && echo "$FAKE_STDERR" >&2
+version=${FAKE_VERSION:-0.15.0}
+has_browser() { [ "$(printf '%s\n' 0.58.0 "$version" | sort -V | head -n1)" = 0.58.0 ]; }
+settings="$HOME/browser-settings.json"
 case "${1:-}" in
-  --version) echo "varlatch ${FAKE_VERSION:-0.15.0} (migration 26)"; exit 0 ;;
+  --version) echo "varlatch $version (migration 26)"; exit 0 ;;
   --help) echo "Usage: varlatch <command>"; exit 0 ;;
+  help)
+    if [ "${2:-}" = browser ] && has_browser; then
+      echo "Usage:"
+      echo "  varlatch browser list [--json]"
+      echo "  varlatch browser open (--server <url> | --default | --system) (<url> | --url-stdin) [--json]"
+      exit 0
+    fi
+    echo "varlatch: no help for ${2:-}: not a command" >&2; exit 64 ;;
+  browser)
+    has_browser || { echo "Usage: varlatch <command>" >&2; exit 64; }
+    shift
+    sub=${1:-}; shift
+    sel=""; key=""; install=""; profile=""; app=false; url_stdin=false
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --server) sel=server; key=$2; shift ;;
+        --default) sel=default ;;
+        --system) sel=system ;;
+        --profile) profile=$2; shift ;;
+        --app) app=true ;;
+        --url-stdin) url_stdin=true ;;
+        --json) ;;
+        -*) exit 64 ;;
+        *) install=$1 ;;
+      esac
+      shift
+    done
+    [ -f "$settings" ] || echo '{"servers":{}}' > "$settings"
+    case "$sub" in
+      list)
+        [ -n "${FAKE_LIST_FAIL:-}" ] && { echo "varlatch browser list: $FAKE_LIST_FAIL" >&2; exit 1; }
+        if [ -f "$HOME/browser-list.json" ]; then cat "$HOME/browser-list.json"; else
+          # As CLIs with pictures print it (Amendment 2): `avatar` (the
+          # picture's absolute path) and `color`. FAKE_NO_AVATARS: as older
+          # CLIs, without them.
+          # (printf, not jq: tests watch jq's arguments.)
+          d0="" d1=""
+          if [ -z "${FAKE_NO_AVATARS:-}" ]; then
+            d0=',"color":"#1A73E8"'
+            d1=$(printf ',"avatar":"%s","color":"#fbbc04"' "$HOME/.config/google-chrome/Profile 1/Google Profile Picture.png")
+          fi
+          printf '{"version":1,"installations":[{"install":"chrome","profiles":[%s,%s]},%s]}\n' \
+            '{"directory":"Default","localName":"Jeremy","account":"me@example.com"'"$d0"'}' \
+            '{"directory":"Profile 1","localName":"Jeremy","account":"work@example.com"'"$d1"'}' \
+            '{"install":"chromium","profiles":[{"directory":"Default","localName":"Personal","account":""}]}'
+        fi ;;
+      show)
+        jq -c --arg sel "$sel" --arg k "$key" '
+          def out(src): {version: 1, source: src} + . + (if .install == "system" then {} else {app: (.app == true)} end);
+          if $sel == "server" and .servers[$k] then .servers[$k] | out("server")
+          elif .default then .default | out("default")
+          else {version: 1, source: "system", install: "system"} end' "$settings" ;;
+      set)
+        if [ -n "${FAKE_SET_FAIL:-}" ]; then echo "varlatch browser set: $FAKE_SET_FAIL" >&2; exit 1; fi
+        jq --arg sel "$sel" --arg k "$key" --arg i "$install" --arg p "$profile" --argjson a "$app" '
+          ({install: $i} + (if $p != "" then {profile: $p} else {} end) + (if $a then {app: true} else {} end)) as $e
+          | if $sel == "server" then .servers[$k] = $e else .default = $e end' "$settings" > "$settings.new"
+        mv "$settings.new" "$settings"; echo "Links now open in $install." ;;
+      unset)
+        jq --arg sel "$sel" --arg k "$key" 'if $sel == "server" then del(.servers[$k]) else del(.default) end' \
+          "$settings" > "$settings.new"
+        mv "$settings.new" "$settings"; echo "Unset." ;;
+      open)
+        $url_stdin || exit 64
+        IFS= read -r url
+        echo "$sel $key $url" >> "$HOME/opened.log"
+        case "${FAKE_OPENED:-chosen}" in
+          chosen) echo '{"version":1,"opened":"chosen","install":"chrome","profile":"Profile 1","app":false}' ;;
+          system) echo '{"version":1,"opened":"system"}' ;;
+          fallback) echo '{"version":1,"opened":"fallback","reason":"profile-missing"}'
+            echo "varlatch: the link went to the default browser instead: chrome has no usable profile." >&2 ;;
+          none) echo '{"version":1,"opened":"none","reason":"system-opener-failed"}'; exit 1 ;;
+          garbage) echo "varlatch browser open: the link is not an http: or https: URL" >&2; exit 64 ;;
+        esac ;;
+      *) exit 64 ;;
+    esac
+    exit 0 ;;
   status)
     sleep "${FAKE_STATUS_SLEEP:-0}"
     if [ -n "${FAKE_STATUS_FAIL:-}" ]; then
@@ -64,7 +153,9 @@ case "$mode" in
     printf '{\n  "version": 1,\n  "state": "signed-in",\n  "credentialId": "crd_test",\n  "expiresAt": "2099-01-01T12:00:00Z"\n}\n'
     ;;
   browser)
-    echo "Open this address to sign in: https://vl.example.com/enroll?state=test"
+    # As the Go CLI prints it: the link, indented, holds the callback's nonce.
+    echo "Complete passkey sign-in in your browser:"
+    echo "  https://vl.example.com/enroll?callback=http%3A%2F%2F127.0.0.1%3A4711%2Fcb-NONCE4711"
     sleep "${FAKE_LOGIN_SLEEP:-0}"
     if [ "${FAKE_LOGIN_RC:-0}" -ne 0 ]; then
       echo "varlatch login: browser sign-in failed: no passkey" >&2

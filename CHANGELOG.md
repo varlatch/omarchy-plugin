@@ -1,5 +1,42 @@
 # Changelog
 
+## Unreleased
+
+- **Open links in a chosen browser profile**, with a Varlatch CLI that has
+  `varlatch browser`. Each server row shows where its links open: the
+  profile's account picture, else its first letter on its color, or a
+  globe for the system's default browser, with a corner mark for an app
+  window. Click it to choose: inherit the default, the system's default
+  browser, the choices already in use, or **All profiles…**, every Chrome,
+  Chromium, Edge or Brave profile by local name, signed-in account and
+  directory, with a filter. **Open in an app window** at the bottom opens
+  the server's own pages in a window without tabs. The picture in the
+  header sets the default for release notes and servers without their own.
+  The menu has the same choices, with glyphs. The CLI stores them, so its
+  own sign-in follows them too.
+- **Hide profiles** you never use from the full list and the menu; **Show
+  hidden** brings them back. This is the plugin's own preference: the CLI's
+  settings do not change, and a profile in use always shows.
+- Every dashboard, sign-in and release-notes link opens through
+  `varlatch browser open`. When the chosen browser cannot be used, the link
+  opens in the default browser and a notice says why. With an older CLI
+  nothing changes: links open with `xdg-open`.
+- A waiting sign-in also offers **open in default browser**, for when the
+  chosen profile has no passkey.
+- **The sign-in link stays out of files and command lines.** It carries a
+  one-time callback code. The plugin used to keep the CLI's sign-in output,
+  link included, in a temporary file, and passed the link to `jq` as an
+  argument. It now reads the output through a pipe and keeps the link in
+  memory and in its private pending sign-in state only. A failed sign-in's
+  notice no longer repeats the link.
+- **`varlatchCommand` never goes through a shell.** It is a JSON array of
+  the program and its arguments, or a string: one naming an existing
+  program as a whole is that program, and any other is split on spaces.
+  Quotes, `$`, `;` and `~` are plain characters now, so a path written with
+  `~` needs to be written in full. This applies everywhere the plugin runs
+  the CLI, the widget's status and verify included, and menu actions quote
+  every server address.
+
 ## 0.6.1 (2026-12-01)
 
 - **A session close to expiry shows amber in the panel**, like the bar

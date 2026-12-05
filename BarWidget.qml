@@ -24,7 +24,30 @@ BarWidget {
   // warning/expired notifies exactly once.
   property var _notified: ({})
 
-  readonly property string command: String(setting("varlatchCommand", "varlatch"))
+  // The CLI, from varlatchCommand: a JSON array is the program and its
+  // arguments; a string naming an existing executable is that program (a
+  // path may hold spaces); any other string is split on whitespace. Either
+  // way it reaches the CLI as an argument vector through a fixed script in
+  // a login shell (for your PATH, ~/.local/bin): never shell text, so
+  // quotes, `$`, `;` and `~` are plain characters. bin/varlatch-menu
+  // follows the same rule.
+  readonly property var commandSetting: setting("varlatchCommand", "varlatch")
+  readonly property string _runArgs: 'exec "$@"'
+  readonly property string _runString: 'c=$1; shift; if [ -x "$c" ] && [ ! -d "$c" ]; then exec "$c" "$@"; fi; '
+    + 'read -rd "" -a w <<<"$c" || true; [ ${#w[@]} -gt 0 ] || w=(varlatch); exec "${w[@]}" "$@"'
+  function cliCommand(args) {
+    var v = commandSetting
+    if (v !== null && v !== undefined && typeof v === "object" && typeof v.length === "number") {
+      var argv = []
+      for (var i = 0; i < v.length; i++) {
+        if (typeof v[i] !== "string") { argv = []; break }
+        argv.push(v[i])
+      }
+      if (argv.length > 0 && argv[0] !== "") return ["bash", "-lc", _runArgs, "varlatch"].concat(argv, args)
+      v = "varlatch"
+    }
+    return ["bash", "-lc", _runString, "varlatch", typeof v === "string" ? v : "varlatch"].concat(args)
+  }
   readonly property int refreshSec: Math.max(15, parseInt(String(setting("refreshIntervalSec", 30)), 10) || 30)
   readonly property bool notifyExpiry: setting("notifyExpiry", "on") !== "off"
   readonly property bool showWhenLoggedOut: setting("showWhenLoggedOut", "on") !== "off"
@@ -94,6 +117,47 @@ BarWidget {
     Quickshell.execDetached(["omarchy-launch-floating-terminal-with-presentation", cmd])
   }
 
+  // ---- Which browser profile opens links (Varlatch ADR-0073). Whether the
+  // CLI has `browser` comes with version-info, which asks once per CLI
+  // version; the installations, profiles and choices are in browser.json,
+  // which the helper re-reads when the panel opens and after a change. The
+  // status poll never asks. Without the command, links open as before.
+  property bool cliBrowser: false
+  property var browserInfo: null
+  FileView {
+    id: browserFile
+    path: Quickshell.env("HOME") + "/.local/state/varlatch-omarchy/browser.json"
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: {
+      var doc = null
+      try { doc = JSON.parse(text()) } catch (e) {}
+      root.browserInfo = doc && typeof doc === "object" ? doc : null
+    }
+    onLoadFailed: root.browserInfo = null
+  }
+  // Profiles hidden from the panel's full list and the menu: pairs of
+  // installation ID and directory key, the plugin's own display preference
+  // (browser-hide / browser-unhide; the CLI's settings are not touched).
+  property var hiddenPairs: []
+  FileView {
+    id: hiddenFile
+    path: Quickshell.env("HOME") + "/.local/state/varlatch-omarchy/hidden.json"
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: {
+      var doc = null
+      try { doc = JSON.parse(text()) } catch (e) {}
+      root.hiddenPairs = Array.isArray(doc) ? doc : []
+    }
+    onLoadFailed: root.hiddenPairs = []
+  }
+  readonly property bool browserCapable: cliBrowser && browserInfo !== null && browserInfo.capable === true
+    && browserInfo.version === cliVersion && sessionState !== "unavailable" && sessionState !== "unsupported"
+  function refreshBrowsers() { if (browserCapable) Quickshell.execDetached([menuHelper, "browser-info"]) }
+
   // Device sign-in (login --start / --wait) arrived in CLI 0.14.0.
   readonly property bool deviceSignIn: {
     var parts = String(cliVersion).split("-")[0].split(".").map(function (n) { return parseInt(n, 10) })
@@ -123,6 +187,7 @@ BarWidget {
       root.latestVersion = (doc && root.validVersion(doc.latest)) ? doc.latest : ""
       root.updateAvailable = doc ? (doc.updateAvailable === true && root.latestVersion !== "") : false
       root.releaseUrl = doc ? doc.releaseUrl || "" : ""
+      root.cliBrowser = doc ? doc.browser === true : false
       if (root._versionQueued) {
         var age = root._queuedMaxAge
         root._versionQueued = false
@@ -274,7 +339,7 @@ BarWidget {
   Process {
     id: verifyProc
     running: false
-    command: ["bash", "-lc", root.command + " status --probe --json"]
+    command: root.cliCommand(["status", "--probe", "--json"])
     stdout: StdioCollector { id: verifyStdout; waitForEnd: true }
     stderr: StdioCollector { id: verifyStderr; waitForEnd: true }
     onExited: function (exitCode) {
@@ -340,7 +405,7 @@ BarWidget {
     id: statusProc
     running: false
     // Login shell so the user's PATH (~/.local/bin) resolves the CLI.
-    command: ["bash", "-lc", root.command + " status --json"]
+    command: root.cliCommand(["status", "--json"])
     stdout: StdioCollector { id: statusStdout; waitForEnd: true }
     stderr: StdioCollector { id: statusStderr; waitForEnd: true }
     onExited: function (exitCode) {
@@ -423,8 +488,21 @@ BarWidget {
       panelLoader.item.open()
       panelLoader.item.expandedServer = server
     }
+    // Open the panel on a server's browser picker ("default" for the
+    // default one), for checks; showAllProfiles also opens its full list.
+    function showPicker(server: string): void {
+      if (!panelLoader.item) return
+      panelLoader.item.open()
+      panelLoader.item.pickerServer = server
+    }
+    function showAllProfiles(server: string): void {
+      if (!panelLoader.item) return
+      panelLoader.item.open()
+      panelLoader.item.pickerServer = server
+      panelLoader.item.pickerAll = true
+    }
     function debugState(): string {
-      return JSON.stringify({ sessionState: root.sessionState, servers: root.servers, pendingLogin: root.pendingLogin, cliVersion: root.cliVersion, cliInstall: root.cliInstall, latestVersion: root.latestVersion, updateAvailable: root.updateAvailable, errorDetail: root.errorDetail, opened: root.opened, hasPanel: !!panelLoader.item, connecting: panelLoader.item ? panelLoader.item.connecting : false, connectFocused: panelLoader.item ? panelLoader.item.connectFocused : false, expandedServer: panelLoader.item ? panelLoader.item.expandedServer : "", loadedVersion: root.loadedVersion, installedVersion: root.installedVersion, pluginUpdated: root.pluginUpdated })
+      return JSON.stringify({ sessionState: root.sessionState, servers: root.servers, pendingLogin: root.pendingLogin, cliVersion: root.cliVersion, cliInstall: root.cliInstall, browserCapable: root.browserCapable, pickerServer: panelLoader.item ? panelLoader.item.pickerServer : "", pickerAll: panelLoader.item ? panelLoader.item.pickerAll : false, hiddenCount: root.hiddenPairs.length, avatarsChecked: panelLoader.item ? Object.keys(panelLoader.item.avatarOk).length : 0, latestVersion: root.latestVersion, updateAvailable: root.updateAvailable, errorDetail: root.errorDetail, opened: root.opened, hasPanel: !!panelLoader.item, connecting: panelLoader.item ? panelLoader.item.connecting : false, connectFocused: panelLoader.item ? panelLoader.item.connectFocused : false, expandedServer: panelLoader.item ? panelLoader.item.expandedServer : "", loadedVersion: root.loadedVersion, installedVersion: root.installedVersion, pluginUpdated: root.pluginUpdated })
     }
   }
 

@@ -108,8 +108,61 @@ update those yourself.
 Signing in needs no terminal window. The CLI opens your browser for the
 passkey prompt and the panel closes, so it never covers the browser. While
 the CLI waits, reopening the panel shows "Signing in to …" with **open
-link**, for when the page opens in the wrong browser, **other device**, and
-**cancel**. The result arrives as a notification.
+link**, for when the page did not open, **open in default browser** (with a
+CLI that has `varlatch browser`, see below), for when the chosen profile
+lacks your passkey, **other device**, and **cancel**. The result arrives as
+a notification.
+
+## Choosing the browser profile
+
+If you keep work and personal browser profiles apart, the passkey for a
+server may live in another profile than the one your system opens. With a
+Varlatch CLI that has `varlatch browser` (it chooses among Chrome, Chromium,
+Edge and Brave profiles; see the CLI's
+[browser profiles page](https://github.com/varlatch/varlatch/blob/main/docs/reference/browser-profiles.md)),
+each server row shows where its links open: the profile's account picture,
+else a circle in the profile's color with its first letter, or a globe for
+the system's default browser. A small window mark in the corner means app
+window. Hover it for the browser, name and account; click it to choose:
+
+- **Inherit default**: the default choice (servers only).
+- **System default**: the system's default browser, whatever the default
+  choice says.
+- the choices in use, by you or another server, first;
+- **All profiles…**: every profile, by its local name, the account it is
+  signed in to, and its directory (Chrome names a signed-in profile after
+  its account, so two profiles can share a local name), plus each
+  browser's last used profile. Type to filter. **hide** leaves a profile
+  out of this list and the menu; **Show hidden** brings it back with
+  **unhide**. A profile in use always shows.
+
+At the bottom, **Open in an app window** opens the server's own pages (the
+dashboard and the sign-in page) in a window without tabs or address bar,
+like Omarchy's web apps. It stays on when you pick another profile. The
+picture in the panel's header sets the default choice the same way: for
+release notes (always a normal tab) and for servers without a choice of
+their own. The menu has the same choices, with glyphs instead of pictures
+and without hidden profiles, under **Open links in** and **Default
+browser**.
+
+Pictures are read from the profile's own directory only after a fresh
+check that the file is a regular file (not a link) of at most 1 MiB, are
+decoded in memory, and are never copied, cached on disk or logged. Hidden
+profiles are this plugin's own preference, kept as browser and directory
+pairs in `~/.local/state/varlatch-omarchy/hidden.json`; the CLI's settings
+do not change. A CLI without pictures shows the letters.
+
+The CLI keeps these choices (`varlatch browser set` and `unset`), so its own
+sign-in follows them too, and the plugin opens every dashboard, sign-in and
+release-notes link with `varlatch browser open`. When the chosen browser or
+profile cannot be used, the link opens in the default browser and a notice
+says why. With an older CLI, the choice is hidden and links open with
+`xdg-open`, as before.
+
+A sign-in link holds a one-time callback code. The plugin keeps it in memory
+and in its private pending sign-in state, and hands it to the CLI on its
+standard input: never in a log, a temporary file or a command line of its
+own.
 
 ## Sign in from another device
 
@@ -146,7 +199,13 @@ Set these with `omarchy bar set varlatch <key> <value>` (add `--json` for
 - `refreshIntervalSec`: how often to poll, in seconds (default 30, minimum
   15).
 - `varlatchCommand`: the CLI to run (default `varlatch` on your `PATH`). For
-  a development build, give its command, with arguments if it needs them.
+  a development build, give its path, or a JSON array of the program and
+  its arguments:
+  `omarchy bar set varlatch varlatchCommand '["env", "VARLATCH_SERVER=https://vl.example.com", "/opt/varlatch/varlatch"]' --json`.
+  A string that names an existing program as a whole is that program, even
+  with spaces in its path; any other string is split on spaces into the
+  program and its arguments. It never goes through a shell: quotes, `$`,
+  `;` and `~` are plain characters, so give full paths.
 - `sessionHours`: how long a new sign-in lasts, from 1 to 24 hours (default
   0: the server's default, 12 hours). Applies to every sign-in the widget
   starts, renewals included.
