@@ -221,7 +221,10 @@ BarWidget {
   // and the CLI's journal records no answer for it. After any answer the
   // journal has one, so nothing asks again on its own. These two maps only
   // keep this widget from starting the helper again on every poll; they
-  // are forgotten with the widget, and the journal is the memory.
+  // are forgotten with the widget, and the journal is the memory. A run
+  // record in renewal.json is not checked here: one left by a reboot or a
+  // killed helper would hide the start-up resume. The helper's per-server
+  // lock refuses a second run while one is live.
   property var _renewSeen: ({})
   property var _renewAsked: ({})
   function considerRenewals(list, now) {
@@ -229,15 +232,13 @@ BarWidget {
     for (var i = 0; i < list.length; i++) {
       var s = list[i]
       var rr = s.remoteRenewal || renewalFields(null)
-      var rec = renewalOf(s.server)
       if (_renewSeen[s.server] !== true) {
         _renewSeen[s.server] = true
-        if (rr.pending !== null && !rec.run) {
+        if (rr.pending !== null) {
           Quickshell.execDetached([menuHelper, "renew-remote", s.server, "--resume"])
           continue
         }
       }
-      if (rec.run) continue
       if (!rr.enrolled || rr.pending !== null || rr.lastOutcome !== null || rr.chainEndPending) continue
       var due = s.state === "warning"
       if (s.expired === true) {

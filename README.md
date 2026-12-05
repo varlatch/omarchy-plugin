@@ -211,7 +211,8 @@ older CLI.
 The CLI does every step and keeps what was asked in its own journal. The
 plugin keeps only what is running now and the last answer's words in
 `~/.local/state/varlatch-omarchy/renewal.json`: no token, and the CLI's
-output never goes to a file. See
+JSON never goes to a file (while a step runs, only its stderr does, in a
+temporary file readable by you only, removed after). See
 [Renewing from your phone](https://github.com/varlatch/varlatch/blob/main/docs/reference/passkeys-and-sessions.md#renewing-from-your-phone)
 in the Varlatch docs.
 

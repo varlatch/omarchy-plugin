@@ -76,11 +76,16 @@ list = [server({ state: "ok" }, { enrolled: true, pending: PENDING })];
 w.considerRenewals(list, NOW); w.considerRenewals(list, NOW);
 check("start-up with a waiting request: --resume, once", w.calls.length === 1 && w.calls[0].endsWith("--resume"), w.calls.join("; "));
 
+// A run record left by a reboot or a killed helper: the helper's lock, not
+// the record, decides whether a run is live, so the start-up resume still
+// happens, once.
 w = widget(true, { servers: { "https://vl.example.com": { run: { kind: "renew", pid: 1 } } } });
-w.considerRenewals([server({ state: "warning" }, { enrolled: true, pending: PENDING })], NOW);
+list = [server({ state: "warning" }, { enrolled: true, pending: PENDING })];
+w.considerRenewals(list, NOW);
 w.renewalInfo = null;
-w.considerRenewals([server({ state: "warning" }, { enrolled: true, pending: PENDING })], NOW);
-check("a run already waiting: no second one, and no resume later", w.calls.length === 0, w.calls.join("; "));
+w.considerRenewals(list, NOW); w.considerRenewals(list, NOW);
+check("a stale run record and a waiting request: one --resume",
+  w.calls.length === 1 && w.calls[0] === "renew-remote https://vl.example.com --resume", w.calls.join("; "));
 
 w = widget(false);
 w.considerRenewals([server({ state: "warning" }, { enrolled: true, pending: PENDING })], NOW);

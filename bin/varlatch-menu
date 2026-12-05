@@ -747,12 +747,21 @@ renewal_edit() {
 }
 
 # The running remote renewal step of a server ($1), when its process lives.
+# A process id can be reused: the process must still be that step's CLI
+# command (`session renew --remote` or `session remote-renewal enable`).
 renewal_run() {
-  local run pid boot
+  local run pid boot kind cmd want
   run=$(jq -c --arg s "$1" '.servers[$s].run // empty' "$RENEWAL_FILE" 2>/dev/null || true)
   [ -n "$run" ] || return 1
-  pid=$(jq -r '.pid // empty' <<<"$run"); boot=$(jq -r '.boot // empty' <<<"$run")
-  [ -n "$pid" ] && { [ -z "$boot" ] || [ "$boot" = "$(boot_id)" ]; } && kill -0 "$pid" 2>/dev/null || return 1
+  pid=$(jq -r '.pid // empty' <<<"$run"); boot=$(jq -r '.boot // empty' <<<"$run"); kind=$(jq -r '.kind // empty' <<<"$run")
+  [[ "$pid" =~ ^[0-9]+$ ]] && { [ -z "$boot" ] || [ "$boot" = "$(boot_id)" ]; } && kill -0 "$pid" 2>/dev/null || return 1
+  case "$kind" in
+    renew) want=" session renew --remote " ;;
+    enable) want=" session remote-renewal enable " ;;
+    *) return 1 ;;
+  esac
+  cmd=" $(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
+  [[ "$cmd" == *"$want"* ]] || return 1
   printf '%s\n' "$run"
 }
 
@@ -873,12 +882,13 @@ enroll_words() {
 }
 
 # Record a server's last answer ($2 kind, $3 outcome, $4 exit code, $5
-# words, $6 retryAfter, $7 the source credential id) and forget its run.
+# words, $6 the source credential id) and forget its run, except for
+# disable, which runs beside a waiting run and leaves it alone.
 renewal_result() {
-  renewal_edit '.servers[$s] = ((.servers[$s] // {}) | del(.run, .stopping)
-    | .result = {kind: $k, outcome: $o, code: ($c | tonumber), text: $t, retryAfter: (if $ra == "" then null else $ra end),
+  renewal_edit '.servers[$s] = ((.servers[$s] // {}) | (if $k == "disable" then . else del(.run, .stopping) end)
+    | .result = {kind: $k, outcome: $o, code: ($c | tonumber), text: $t,
                  credentialId: (if $id == "" then null else $id end), at: (now | floor)})' \
-    --arg s "$1" --arg k "$2" --arg o "$3" --arg c "$4" --arg t "$5" --arg ra "${6:-}" --arg id "${7:-}"
+    --arg s "$1" --arg k "$2" --arg o "$3" --arg c "$4" --arg t "$5" --arg id "${6:-}"
 }
 
 # Run the CLI ($@) in its own session, recording it as $RUN_SERVER's
@@ -1344,7 +1354,7 @@ PY
     rule=$(jq -r '.rule // empty' <<<"$doc" 2>/dev/null || true)
     retry=$(jq -r '.retryAfter // empty' <<<"$doc" 2>/dev/null || true)
     words=$(renewal_words "$outcome" "$RUN_RC" "$rule" "$retry" "$RUN_ERR")
-    renewal_result "$server" renew "${outcome:-error}" "$RUN_RC" "$words" "$retry" "$credential"
+    renewal_result "$server" renew "${outcome:-error}" "$RUN_RC" "$words" "$credential"
     host=$(host_of "$server")
     case "$RUN_RC:$outcome" in
       0:approved) notify "Renewed your session on $host from another device." ;;
@@ -1376,7 +1386,7 @@ PY
     out=$(run_cli session renew --remote --cancel --server "$server" --json 2>"$RUN_ERR") && rc=0 || rc=$?
     outcome=$(jq -r 'select(type == "object") | .outcome // empty' <<<"$out" 2>/dev/null | tail -n 1 || true)
     words=$(renewal_words "$outcome" "$rc" "" "" "$RUN_ERR")
-    renewal_result "$server" cancel "${outcome:-error}" "$rc" "$words" "" "$credential"
+    renewal_result "$server" cancel "${outcome:-error}" "$rc" "$words" "$credential"
     notify "Remote renewal for $host: $words."
     refresh_widget
     ;;
@@ -1413,7 +1423,7 @@ PY
     fi
     words=$(enroll_words "$status" "$rc" "$(jq -r '.rule // empty' <<<"$doc" 2>/dev/null)" \
       "$(jq -r '.message // empty' <<<"$doc" 2>/dev/null)" "$RUN_ERR")
-    renewal_result "$server" enable "${status:-error}" "$rc" "$words" "" "$credential"
+    renewal_result "$server" enable "${status:-error}" "$rc" "$words" "$credential"
     host=$(host_of "$server")
     if [ "$rc" -eq 0 ] && [ "$status" != pending ]; then notify "$host: $words."
     else notify-send -a Varlatch -u critical "Varlatch" "Remote renewal for $host: $words."; fi
@@ -1452,7 +1462,7 @@ PY
         if grep -q 'older than this CLI' "$RUN_ERR" 2>/dev/null; then words="The server is too old for remote renewal"
         else words=$(stderr_summary "$RUN_ERR"); words=${words:-Remote renewal could not be turned off (exit $rc)}; fi ;;
     esac
-    renewal_result "$server" disable "$([ "$rc" -eq 0 ] && echo off || echo error)" "$rc" "$words" "" "$credential"
+    renewal_result "$server" disable "$([ "$rc" -eq 0 ] && echo off || echo error)" "$rc" "$words" "$credential"
     host=$(host_of "$server")
     if [ "$rc" -eq 0 ]; then notify "$host: $words."
     else notify-send -a Varlatch -u critical "Varlatch" "Remote renewal for $host: $words."; fi
@@ -2054,7 +2064,7 @@ if ver.get("remoteRenewal") is True and not cli_missing:
             if ver.get("remoteRenewalCancel") is True:
                 entries.append((f"varlatch.rrcancel{i}", {"icon": "", "label": "Cancel the renewal request" + on,
                     "action": helper("renew-cancel", s["server"])}))
-        elif rr.get("enrolled") and (rr.get("lastOutcome") or s.get("expiring") or s.get("expired")):
+        elif rr.get("enrolled") and not rr.get("chainEndPending") and (rr.get("lastOutcome") or s.get("expiring") or s.get("expired")):
             later = clock(rr.get("retryAfter"))
             entries.append((f"varlatch.rrask{i}", {"icon": "", "label": "Ask on phone" + on,
                 "description": f"{h} · after {later.astimezone().strftime('%H:%M')}" if later

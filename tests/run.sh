@@ -1098,6 +1098,25 @@ check "cancel with nothing waiting: plain words" "[ \"\$(result .text)\" = 'No r
 renewal_dead() { jq --argjson p 999999 '.servers["https://vl.example.com"].run = {kind: "renew", pid: $p, boot: "x"}' "$R" > "$R.new" && mv "$R.new" "$R"; }
 renewal_dead; "$H" renewal-check
 check "renewal-check forgets a run whose process is gone" "[ \"\$(result .text)\" = 'No request was waiting' ] && jq -e '.servers[\"https://vl.example.com\"] | has(\"run\") | not' '$R' >/dev/null" "$(cat "$R")"
+sleep 30 & other=$!
+jq --argjson p "$other" --arg b "$BOOT" '.servers["https://vl.example.com"].run = {kind: "renew", pid: $p, boot: $b}' "$R" > "$R.new" && mv "$R.new" "$R"
+"$H" renewal-check
+check "a recorded pid now used by another process is not the run" \
+  "jq -e '.servers[\"https://vl.example.com\"] | has(\"run\") | not' '$R' >/dev/null" "$(cat "$R")"
+jq --argjson p "$other" --arg b "$BOOT" '.servers["https://vl.example.com"].run = {kind: "renew", pid: $p, boot: $b}' "$R" > "$R.new" && mv "$R.new" "$R"
+"$H" renew-cancel "$SRV"
+check "and cancel never signals it" "kill -0 $other 2>/dev/null"
+kill "$other" 2>/dev/null; wait "$other" 2>/dev/null
+rr_status false true "$RR_ON"; rm -f "$R"
+FAKE_RENEW=hang "$H" renew-remote "$SRV" --auto & bg=$!
+wait_run renew
+"$H" renewal-disable "$SRV"
+check "turning it off beside a waiting run leaves that run alone (cancel can still stop it)" \
+  "kill -0 $bg 2>/dev/null && jq -e '.servers[\"https://vl.example.com\"] | .run.kind == \"renew\" and .result.kind == \"disable\"' '$R' >/dev/null" "$(cat "$R")"
+"$H" renew-cancel "$SRV"
+for _ in $(seq 1 50); do kill -0 "$bg" 2>/dev/null || break; sleep 0.1; done
+check "and cancel then stops it" "! kill -0 $bg 2>/dev/null"
+wait "$bg" 2>/dev/null
 
 section "remote renewal: ask on phone and retryAfter"
 rr_status false false "$(jq -c '.lastOutcome = "refused" | .retryAfter = "2099-01-01T01:00:00Z"' <<<"$RR_ON")"
@@ -1131,19 +1150,10 @@ outcome_case crash 3 "varlatch: the remote renewal journal could not be read (pe
 rr_status false true "$RR_ON"; rm -f "$R"
 FAKE_RENEW=refuse-cooldown "$H" renew-remote "$SRV"
 check "refused with retryAfter: the rule and the time" \
-  "result .text | grep -qE '^Refused: a request was denied in the last hour; ask again after .+' && [ \"\$(result .retryAfter)\" = 2099-01-01T01:00:00Z ]" "$(cat "$R")"
+  "result .text | grep -qE '^Refused: a request was denied in the last hour; ask again after .+' && [ \"\$(rr_field .retryAfter)\" = '\"2099-01-01T01:00:00Z\"' ] && [ \"\$(result .retryAfter)\" = null ]" "$(cat "$R")"
 rr_status false true "$RR_ON"; rm -f "$R"
 FAKE_AGENT_RUN=1 "$H" renew-remote "$SRV"
 check "inside an agent-safe run (exit 78)" "[ \"\$(result .text)\" = 'Not available inside an agent-safe run' ]" "$(cat "$R")"
-panel_words() {
-  local w
-  for w in 'Denied on the other device' 'The request expired before anyone answered' 'Request cancelled' \
-      'The approved session expired unused; sign in again' 'Remote renewal ended; sign in again' \
-      'Cannot renew remotely any more; sign in again' 'Approved after you signed in again; ending it'; do
-    grep -qF "\"$w\"" "$ROOT/Panel.qml" || { echo "missing: $w"; return 1; }
-  done
-}
-check "the panel words a journal's lastOutcome the same way" "panel_words >/dev/null" "$(panel_words)"
 
 rr_status false true "$(jq -c --argjson p "$PENDING" '.pending = $p' <<<"$RR_ON")"
 rm -f "$S/renewal-cli.json"

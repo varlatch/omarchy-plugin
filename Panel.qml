@@ -1274,7 +1274,7 @@ Panel {
               readonly property bool waiting: !confirming && (rr.pending !== null || (!!run && run.kind === "renew"))
               readonly property bool running: !!run && run.kind === "renew"
               readonly property string line: root.renewalLine(m, rec, waiting || confirming)
-              readonly property string retryAfter: rr.retryAfter || (rec.result && rec.result.retryAfter) || ""
+              readonly property string retryAfter: rr.retryAfter || ""
               readonly property bool later: isFinite(Date.parse(retryAfter)) && Date.parse(retryAfter) > root.nowMs
               readonly property bool canAsk: rr.enrolled && !waiting && !confirming && !rr.chainEndPending
                 && (rr.lastOutcome !== null || m.expired === true || m.state === "warning")
