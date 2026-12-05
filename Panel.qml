@@ -1,6 +1,7 @@
 import QtQuick
 import QtQuick.Effects
 import Quickshell
+import Quickshell.Io
 import qs.Commons
 import qs.Ui
 
@@ -45,49 +46,65 @@ Panel {
         hostWidget.checkPluginUpdate()
       }
       if (hostWidget) hostWidget.refreshBrowsers()
+      // Every avatar's picture waits for a load check made after this.
+      avatarFloor = wantAvatars()
     } else {
       connecting = false
       connectError = ""
       expandedServer = ""
       pickerServer = ""
+      avatarOk = ({})
     }
   }
 
-  // ---- Which browser profile opens links (Varlatch ADR-0073): each
-  // server's own choice, or the default one. Read from the helper's
-  // browser.json; changed with `varlatch browser set` and `unset` through
-  // the helper. Local names and accounts are shown as plain text only.
+  // ---- Which browser profile opens links (Varlatch ADR-0073, Amendment
+  // 2): each server's own choice, or the default one. Read from the
+  // helper's browser.json; changed with `varlatch browser set` and `unset`
+  // through the helper. A profile is its installation ID and directory key,
+  // never a name or a path. Local names and accounts are plain text only.
   readonly property bool browserCapable: hostWidget ? hostWidget.browserCapable : false
   readonly property var browserInfo: hostWidget ? hostWidget.browserInfo : null
   readonly property var installs: browserInfo && Array.isArray(browserInfo.installations) ? browserInfo.installations : []
-  // The picker showing: a server address, "default", or "" for none.
+  // Profiles hidden from the picker's full list (the helper's hidden.json).
+  readonly property var hiddenPairs: hostWidget && Array.isArray(hostWidget.hiddenPairs) ? hostWidget.hiddenPairs : []
+  // The picker showing: a server address, "default", or "" for none; and
+  // in it, the full list, its filter, and whether hidden profiles show.
   property string pickerServer: ""
+  property bool pickerAll: false
+  property string pickerFilter: ""
+  property bool pickerShowHidden: false
+  property bool filterFocused: false
+  onPickerServerChanged: {
+    pickerAll = false
+    pickerFilter = ""
+    pickerShowHidden = false
+    filterFocused = false
+  }
+  function togglePicker(server) { pickerServer = pickerServer === server ? "" : server }
 
   function installName(id) {
     var names = { chrome: "Chrome", chromium: "Chromium", edge: "Edge", brave: "Brave" }
     return names[id] || String(id)
   }
-  // Local name, account when signed in, and directory: Chrome names
-  // profiles after their account, so local names repeat.
-  function profileText(install, directory) {
+  function findProfile(install, directory) {
+    if (!directory) return null
     for (var i = 0; i < installs.length; i++) {
       if (installs[i].install !== install) continue
       var profiles = installs[i].profiles || []
-      for (var j = 0; j < profiles.length; j++) {
-        var p = profiles[j]
-        if (p.directory !== directory) continue
-        var parts = [String(p.localName || ""), String(p.account || "")].filter(function (x) { return x !== "" })
-        return parts.join(" · ") + " (" + directory + ")"
-      }
+      for (var j = 0; j < profiles.length; j++)
+        if (profiles[j] && profiles[j].directory === directory) return profiles[j]
     }
-    return directory + " (not found here)"
+    return null
   }
+  function nonEmpty(x) { return x !== "" }
+  // The browser, local name and account (tooltips, the inherited choice).
   function choiceText(c) {
-    if (!c || c.install === "system") return "System default"
+    if (!c || !c.install || c.install === "system") return "System default"
     var t = installName(c.install)
-    if (c.profile) t += " · " + profileText(c.install, c.profile)
-    if (c.app === true) t += " · app window"
-    return t
+    if (!c.profile) return t + " · last used profile"
+    var p = findProfile(c.install, c.profile)
+    if (!p) return t + " · " + c.profile + " (not found here)"
+    return [t, String(p.localName || ""), String(p.account || "")].filter(nonEmpty).join(" · ")
   }
   function defaultChoice() {
     var d = browserInfo ? browserInfo.default : null
@@ -97,31 +114,168 @@ Panel {
     var m = browserInfo && browserInfo.servers ? browserInfo.servers[server] : null
     return m && m.source === "server" ? m : null
   }
+  // The choice a server's links open in (its own, else the default, else
+  // the system's), as `browser show` gives it; "default" for the default.
+  function resolvedChoice(server) {
+    var system = { source: "system", install: "system", app: false }
+    if (server === "default") return defaultChoice() || system
+    var m = browserInfo && browserInfo.servers ? browserInfo.servers[server] : null
+    if (m && typeof m === "object" && typeof m.install === "string") return m
+    return defaultChoice() || system
+  }
   function selector(server) { return server === "default" ? ["--default"] : ["--server", server] }
-  // The choices offered: "Inherit default" (a server only), "System
-  // default", then each installation's profiles; each with the helper's
-  // arguments and whether it is the current one.
-  function pickerOptions(server) {
-    var isDefault = server === "default"
-    var own = isDefault ? defaultChoice() : ownChoice(server)
-    var out = []
-    if (!isDefault) out.push({ label: "Inherit default (" + choiceText(defaultChoice()) + ")", args: ["inherit"], current: own === null })
-    out.push({ label: "System default", args: ["system"], current: isDefault ? own === null : (own !== null && own.install === "system") })
-    for (var i = 0; i < installs.length; i++) {
-      var inst = installs[i].install
-      var profiles = installs[i].profiles || []
-      if (profiles.length === 0)
-        out.push({ label: installName(inst) + " (last-used profile)", args: [inst],
-          current: own !== null && own.install === inst && !own.profile })
-      for (var j = 0; j < profiles.length; j++)
-        out.push({ label: installName(inst) + " · " + profileText(inst, profiles[j].directory), args: [inst, profiles[j].directory],
-          current: own !== null && own.install === inst && own.profile === profiles[j].directory })
+  function pairKey(install, directory) { return install + "\n" + (directory || "") }
+  // The choices in use: the default and every server's own choice, once per
+  // installation and directory (none: the last used profile). Never hidden.
+  function inUseChoices() {
+    var list = [defaultChoice()], out = [], seen = {}
+    for (var i = 0; i < servers.length; i++) list.push(ownChoice(servers[i].server))
+    for (var j = 0; j < list.length; j++) {
+      var c = list[j]
+      if (!c || typeof c.install !== "string" || c.install === "system") continue
+      var dir = typeof c.profile === "string" ? c.profile : ""
+      var k = pairKey(c.install, dir)
+      if (seen[k]) continue
+      seen[k] = true
+      out.push({ install: c.install, directory: dir, hidden: false })
     }
     return out
   }
-  function choose(server, args) {
-    act(["browser-choose"].concat(selector(server), args))
+  function isHidden(install, directory) {
+    return hiddenPairs.some(function (h) { return !!h && h.install === install && h.directory === directory })
+  }
+  // A picker row's text: the local name (else the account, else the
+  // directory), then the browser, the account and the directory key. A row
+  // for an installation without a profile: its name, ID and "last used
+  // profile".
+  function rowTitle(install, directory) {
+    if (!directory) return installName(install)
+    var p = findProfile(install, directory)
+    var name = p ? String(p.localName || "") || String(p.account || "") : ""
+    return name !== "" ? name : directory
+  }
+  function rowDetail(install, directory) {
+    if (!directory) return install + " · last used profile"
+    var p = findProfile(install, directory)
+    var parts = [installName(install)]
+    if (p && p.localName && p.account) parts.push(String(p.account))
+    parts.push(p ? directory : directory + " (not found here)")
+    return parts.join(" · ")
+  }
+  // The full list: every profile of every installation, then that
+  // installation's last used profile; hidden profiles only on request. The
+  // filter is a case-insensitive substring of the row's text or the ID.
+  function fullRows(filter, showHidden) {
+    var f = String(filter || "").toLowerCase(), out = []
+    function add(row) {
+      var text = (rowTitle(row.install, row.directory) + " " + rowDetail(row.install, row.directory) + " " + row.install).toLowerCase()
+      if (f === "" || text.indexOf(f) >= 0) out.push(row)
+    }
+    for (var i = 0; i < installs.length; i++) {
+      var inst = installs[i].install
+      var profiles = installs[i].profiles || []
+      for (var j = 0; j < profiles.length; j++) {
+        if (!profiles[j] || typeof profiles[j].directory !== "string") continue
+        var hidden = isHidden(inst, profiles[j].directory)
+        if (hidden && !showHidden) continue
+        add({ install: inst, directory: profiles[j].directory, hidden: hidden })
+      }
+      add({ install: inst, directory: "", hidden: false })
+    }
+    return out
+  }
+  function hiddenCount() {
+    var n = 0
+    for (var i = 0; i < installs.length; i++) {
+      var profiles = installs[i].profiles || []
+      for (var j = 0; j < profiles.length; j++)
+        if (profiles[j] && isHidden(installs[i].install, profiles[j].directory)) n++
+    }
+    return n
+  }
+  function isCurrent(own, install, directory) {
+    return own !== null && own.install === install && String(own.profile || "") === directory
+  }
+  // Storing (Amendment 2): the helper runs `browser set` or `unset`, and
+  // keeps the edited choice's own app window setting.
+  function choose(server, install, directory) {
+    act(["browser-choose"].concat(selector(server), directory ? [install, directory] : [install]))
     pickerServer = ""
+  }
+  function rowTooltip(server) {
+    var c = resolvedChoice(server)
+    var t = "Opens in " + choiceText(c)
+    if (c.app === true) t += ", in an app window"
+    if (c.source === "default") t += " (the default)"
+    return t + ". Click to change."
+  }
+  function defaultTooltip() {
+    var c = defaultChoice()
+    return "Default browser: " + choiceText(c) + (c && c.app === true ? ", in an app window" : "")
+      + ". For release notes and servers without a choice of their own. Click to change."
+  }
+
+  // ---- Avatars. A circle in the profile's color (grey without one) with
+  // the first letter of its local name, or of its account; black or white,
+  // whichever contrasts more (WCAG relative luminance). Its picture instead
+  // when the CLI gave one and it passes the load check.
+  readonly property color neutral: "#8a8a8a"
+  function avatarLetter(p) {
+    var name = p ? String(p.localName || "") || String(p.account || "") : ""
+    if (name === "") return "?"
+    return String.fromCodePoint(name.codePointAt(0)).toUpperCase()
+  }
+  function luminance(c) {
+    function lin(v) { return v <= 0.03928 ? v / 12.92 : Math.pow((v + 0.055) / 1.055, 2.4) }
+    return 0.2126 * lin(c.r) + 0.7152 * lin(c.g) + 0.0722 * lin(c.b)
+  }
+  function letterColor(c) {
+    var l = luminance(c)
+    return (1.05 / (l + 0.05)) >= ((l + 0.05) / 0.05) ? "#ffffff" : "#000000"
+  }
+  function fileUrl(path) {
+    return "file://" + String(path).split("/").map(encodeURIComponent).join("/")
+  }
+
+  // The load check runs just before pictures load: the helper lstats each
+  // path again (exact file name, a regular file, at most 1 MiB). An avatar
+  // asks for a check when it is created or its picture changes, and loads
+  // only once a check that started after that has answered; opening the
+  // panel asks again for every avatar. Closing it drops the pictures.
+  property var avatarOk: ({})
+  property int avatarDone: 0
+  property int avatarFloor: 0
+  property int _avatarWant: 0
+  property int _avatarRunning: 0
+  function wantAvatars() {
+    if (!opened) return 0
+    var queued = _avatarWant > avatarDone && _avatarWant !== _avatarRunning
+    if (!queued) _avatarWant = _avatarWant + 1
+    avatarTimer.restart()
+    return _avatarWant
+  }
+  Timer {
+    id: avatarTimer
+    interval: 30
+    onTriggered: {
+      if (avatarProc.running || root._avatarWant <= root.avatarDone) return
+      root._avatarRunning = root._avatarWant
+      avatarProc.running = true
+    }
+  }
+  Process {
+    id: avatarProc
+    running: false
+    command: [root.menuHelper, "avatar-check"]
+    stdout: StdioCollector { id: avatarOut; waitForEnd: true }
+    onExited: function (exitCode) {
+      var doc = null
+      if (exitCode === 0) { try { doc = JSON.parse(String(avatarOut.text || "")) } catch (e) {} }
+      root.avatarOk = root.opened && doc && typeof doc === "object" && !Array.isArray(doc) ? doc : ({})
+      root.avatarDone = root._avatarRunning
+      root._avatarRunning = 0
+      if (root._avatarWant > root.avatarDone) avatarTimer.restart()
+    }
   }
 
   function shortHost(url) { return hostWidget ? hostWidget.shortHost(url) : String(url) }
@@ -241,57 +395,405 @@ Panel {
     }
   }
 
-  // The "Open in" choice for a server (or "default"): the current one, the
-  // options with a check on it, and the app window toggle beside a chosen
-  // profile, as Omarchy's own web apps open.
+  // A choice's avatar: {install, profile, app} as the CLI gives it, or
+  // install "system". A profile: its picture, else its letter on its color.
+  // System default: a plain browser glyph. An installation without a
+  // profile: the glyph with the installation ID's first letter. `showApp`
+  // adds the app window mark in the corner (the rows, never the picker).
+  component Avatar: Item {
+    id: av
+    property var choice: null
+    property bool showApp: false
+    property real size: Style.space(22)
+    width: size
+    height: size
+
+    readonly property string kind: !choice || typeof choice.install !== "string" || choice.install === "system" ? "system"
+      : (choice.profile ? "profile" : "install")
+    readonly property var prof: kind === "profile" ? root.findProfile(choice.install, choice.profile) : null
+    readonly property string pic: prof && typeof prof.avatar === "string" ? prof.avatar : ""
+    readonly property color circle: kind !== "profile" ? Qt.alpha(root.fg, 0.14)
+      : (prof && /^#[0-9a-f]{6}$/.test(String(prof.color || "")) ? prof.color : root.neutral)
+    // The load check this avatar waits for (see wantAvatars).
+    property int bornGen: 0
+    onPicChanged: if (pic !== "") bornGen = root.wantAvatars()
+    Component.onCompleted: if (pic !== "") bornGen = root.wantAvatars()
+    readonly property bool picAllowed: root.opened && pic !== "" && root.avatarDone >= bornGen
+      && root.avatarDone >= root.avatarFloor && root.avatarOk[pic] === true
+
+    Rectangle {
+      anchors.fill: parent
+      radius: width / 2
+      color: av.circle
+      visible: !picture.shown
+    }
+    Text {
+      anchors.centerIn: parent
+      visible: av.kind === "profile" && !picture.shown
+      textFormat: Text.PlainText
+      text: root.avatarLetter(av.prof)
+      color: root.letterColor(av.circle)
+      font.family: root.fontFamily
+      font.pixelSize: Math.round(av.size * 0.5)
+      font.bold: true
+    }
+    Text {
+      anchors.centerIn: parent
+      visible: av.kind !== "profile"
+      textFormat: Text.PlainText
+      text: ""
+      color: root.fg
+      font.family: root.fontFamily
+      font.pixelSize: Math.round(av.size * 0.6)
+    }
+    // An installation without a profile: its ID's first letter.
+    Rectangle {
+      visible: av.kind === "install"
+      width: Math.round(av.size * 0.5)
+      height: width
+      radius: width / 2
+      anchors.left: parent.left
+      anchors.bottom: parent.bottom
+      anchors.leftMargin: -Math.round(av.size * 0.08)
+      anchors.bottomMargin: -Math.round(av.size * 0.08)
+      color: root.fg
+      Text {
+        anchors.centerIn: parent
+        textFormat: Text.PlainText
+        text: av.kind === "install" ? String(av.choice.install).charAt(0).toUpperCase() : ""
+        color: root.letterColor(root.fg)
+        font.family: root.fontFamily
+        font.pixelSize: Math.round(parent.width * 0.7)
+        font.bold: true
+      }
+    }
+    // The picture, decoded in memory only. A Canvas, not an Image: an Image
+    // that fails to open or decode a file logs its path, and the path is
+    // identifying data. A Canvas fails silently, and then the letter shows.
+    Canvas {
+      id: picture
+      anchors.fill: parent
+      readonly property string want: av.picAllowed ? root.fileUrl(av.pic) : ""
+      property string held: ""
+      property bool ok: false
+      readonly property bool shown: ok && held !== ""
+      visible: shown
+      function swap() {
+        if (held === want) return
+        if (held !== "") unloadImage(held)
+        ok = false
+        held = want
+        if (held !== "") {
+          loadImage(held)
+          settle()
+        }
+        requestPaint()
+      }
+      function settle() {
+        if (held === "") return
+        if (isImageError(held)) ok = false
+        else if (isImageLoaded(held)) ok = true
+        requestPaint()
+      }
+      onWantChanged: swap()
+      Component.onCompleted: swap()
+      Component.onDestruction: if (held !== "") unloadImage(held)
+      onImageLoaded: settle()
+      onVisibleChanged: if (visible) requestPaint()
+      onPaint: {
+        var ctx = getContext("2d")
+        ctx.reset()
+        if (!ok || held === "") return
+        ctx.save()
+        ctx.beginPath()
+        ctx.arc(width / 2, height / 2, Math.min(width, height) / 2, 0, 2 * Math.PI)
+        ctx.closePath()
+        ctx.clip()
+        ctx.drawImage(held, 0, 0, width, height)
+        ctx.restore()
+      }
+    }
+    // App window: a small window mark in the corner.
+    Rectangle {
+      visible: av.showApp
+      width: Math.round(av.size * 0.48)
+      height: Math.round(width * 0.8)
+      radius: Math.max(1, Math.round(width * 0.15))
+      anchors.right: parent.right
+      anchors.bottom: parent.bottom
+      anchors.rightMargin: -Math.round(av.size * 0.1)
+      anchors.bottomMargin: -Math.round(av.size * 0.06)
+      color: root.fg
+      border.width: 1
+      border.color: Qt.alpha(root.letterColor(root.fg), 0.6)
+      Rectangle {
+        anchors.left: parent.left
+        anchors.right: parent.right
+        anchors.top: parent.top
+        anchors.margins: 2
+        height: Math.max(1, Math.round(parent.height * 0.22))
+        color: root.letterColor(root.fg)
+      }
+    }
+  }
+
+  // One picker row: an avatar, the text as plain text, a check on the
+  // current choice, and on hover an action (hide / unhide).
+  component PickerRow: Rectangle {
+    id: prow
+    property var choice: null
+    property string title: ""
+    property string detail: ""
+    property bool current: false
+    property bool dimmed: false
+    property string actionLabel: ""
+    signal picked()
+    signal actionClicked()
+    width: parent ? parent.width : 0
+    height: Math.max(prowAvatar.height, prowTexts.implicitHeight) + Style.space(8)
+    radius: Style.space(4)
+    color: prowHover.hovered ? Qt.alpha(root.fg, 0.10) : "transparent"
+    HoverHandler { id: prowHover }
+    MouseArea {
+      anchors.fill: parent
+      cursorShape: Qt.PointingHandCursor
+      onClicked: prow.picked()
+    }
+    Avatar {
+      id: prowAvatar
+      anchors.left: parent.left
+      anchors.leftMargin: Style.space(6)
+      anchors.verticalCenter: parent.verticalCenter
+      visible: prow.choice !== null
+      size: prow.choice !== null ? Style.space(22) : 0
+      choice: prow.choice
+    }
+    Column {
+      id: prowTexts
+      anchors.left: prowAvatar.right
+      anchors.leftMargin: prow.choice !== null ? Style.space(8) : 0
+      anchors.right: prowSide.left
+      anchors.rightMargin: Style.space(6)
+      anchors.verticalCenter: parent.verticalCenter
+      Text {
+        width: parent.width
+        elide: Text.ElideRight
+        textFormat: Text.PlainText
+        text: prow.title
+        color: prow.current ? root.fg : prow.dimmed ? root.dim : Qt.lighter(root.dim, 1.25)
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+      }
+      Text {
+        visible: prow.detail !== ""
+        width: parent.width
+        elide: Text.ElideRight
+        textFormat: Text.PlainText
+        text: prow.detail
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Math.round(Style.font.caption * 0.9)
+      }
+    }
+    Row {
+      id: prowSide
+      anchors.right: parent.right
+      anchors.rightMargin: Style.space(6)
+      anchors.verticalCenter: parent.verticalCenter
+      spacing: Style.space(6)
+      Chip {
+        visible: prow.actionLabel !== "" && (prowHover.hovered || prow.dimmed)
+        label: prow.actionLabel
+        onClicked: prow.actionClicked()
+      }
+      Text {
+        visible: prow.current
+        anchors.verticalCenter: parent.verticalCenter
+        textFormat: Text.PlainText
+        text: "✓"
+        color: root.fg
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+      }
+    }
+  }
+
+  // The picker for a server (or "default"): "Inherit default" (a server
+  // only), "System default", the choices in use, then "All profiles…" with
+  // a filter and Hide / Show hidden; the app window switch at the bottom
+  // when the edited choice has an installation. Amendment 2's order.
   component BrowserPicker: Column {
     id: picker
     property string server: ""
-    readonly property var own: server === "default" ? root.defaultChoice() : root.ownChoice(server)
-    spacing: Style.space(4)
+    readonly property bool isDefault: server === "default"
+    readonly property var own: isDefault ? root.defaultChoice() : root.ownChoice(server)
+    width: parent ? parent.width : 0
+    spacing: Style.space(2)
 
     Text {
       width: parent.width
       wrapMode: Text.WordWrap
       textFormat: Text.PlainText
-      text: picker.server === "default"
+      text: picker.isDefault
         ? "Release notes, and servers without a choice of their own, open in:"
         : "This server's links open in:"
       color: root.dim
       font.family: root.fontFamily
       font.pixelSize: Style.font.caption
+      bottomPadding: Style.space(4)
     }
 
+    PickerRow {
+      visible: !picker.isDefault
+      choice: root.resolvedChoice("default")
+      title: "Inherit default"
+      detail: root.choiceText(root.defaultChoice())
+      current: picker.own === null
+      onPicked: {
+        root.act(["browser-choose"].concat(root.selector(picker.server), ["inherit"]))
+        root.pickerServer = ""
+      }
+    }
+    PickerRow {
+      choice: ({ install: "system" })
+      title: "System default"
+      detail: "The system's default browser"
+      current: picker.isDefault ? picker.own === null : (picker.own !== null && picker.own.install === "system")
+      onPicked: {
+        root.act(["browser-choose"].concat(root.selector(picker.server), ["system"]))
+        root.pickerServer = ""
+      }
+    }
     Repeater {
-      model: root.pickerOptions(picker.server)
-      delegate: Rectangle {
-        id: option
+      model: root.inUseChoices()
+      delegate: PickerRow {
         required property var modelData
-        width: picker.width
-        height: optionText.implicitHeight + Style.space(8)
-        radius: Style.space(4)
-        color: optionMouse.containsMouse ? Qt.alpha(root.fg, 0.12) : "transparent"
+        choice: ({ install: modelData.install, profile: modelData.directory })
+        title: root.rowTitle(modelData.install, modelData.directory)
+        detail: root.rowDetail(modelData.install, modelData.directory)
+        current: root.isCurrent(picker.own, modelData.install, modelData.directory)
+        onPicked: root.choose(picker.server, modelData.install, modelData.directory)
+      }
+    }
+    PickerRow {
+      visible: root.installs.length > 0
+      title: (root.pickerAll ? "▾  " : "▸  ") + "All profiles…"
+      onPicked: {
+        root.pickerAll = !root.pickerAll
+        if (root.pickerAll) Qt.callLater(function () { filterField.forceActiveFocus() })
+      }
+    }
+
+    Column {
+      visible: root.pickerAll
+      width: parent.width
+      spacing: Style.space(4)
+
+      TextField {
+        id: filterField
+        width: parent.width
+        placeholderText: "Filter by browser, name, account or directory"
+        foreground: root.fg
+        font.family: root.fontFamily
+        inputMethodHints: Qt.ImhNoAutoUppercase | Qt.ImhNoPredictiveText
+        onTextChanged: root.pickerFilter = text
+        onActiveFocusChanged: root.filterFocused = activeFocus
+        Keys.onPressed: function (event) {
+          if (event.key === Qt.Key_Escape) {
+            if (text !== "") text = ""
+            else root.pickerServer = ""
+            event.accepted = true
+          }
+        }
+      }
+
+      ListView {
+        id: allList
+        width: parent.width
+        height: Math.min(contentHeight, Style.space(240))
+        clip: true
+        boundsBehavior: Flickable.StopAtBounds
+        model: root.fullRows(root.pickerFilter, root.pickerShowHidden)
+        delegate: PickerRow {
+          required property var modelData
+          width: allList.width
+          choice: ({ install: modelData.install, profile: modelData.directory })
+          title: root.rowTitle(modelData.install, modelData.directory)
+          detail: root.rowDetail(modelData.install, modelData.directory)
+          current: root.isCurrent(picker.own, modelData.install, modelData.directory)
+          dimmed: modelData.hidden
+          actionLabel: modelData.directory === "" ? "" : modelData.hidden ? "unhide" : "hide"
+          onPicked: root.choose(picker.server, modelData.install, modelData.directory)
+          onActionClicked: root.act([modelData.hidden ? "browser-unhide" : "browser-hide", modelData.install, modelData.directory])
+        }
+      }
+
+      Text {
+        visible: allList.count === 0
+        width: parent.width
+        textFormat: Text.PlainText
+        text: "No profile matches."
+        color: root.dim
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+      }
+
+      Item {
+        readonly property int hidden: root.hiddenCount()
+        visible: hidden > 0
+        width: parent.width
+        height: Math.max(showHiddenText.implicitHeight, showHiddenSwitch.height)
         Text {
-          id: optionText
+          id: showHiddenText
           anchors.left: parent.left
-          anchors.right: parent.right
-          anchors.leftMargin: Style.space(6)
-          anchors.rightMargin: Style.space(6)
           anchors.verticalCenter: parent.verticalCenter
-          elide: Text.ElideRight
           textFormat: Text.PlainText
-          text: (option.modelData.current ? "✓  " : "    ") + option.modelData.label
-          color: option.modelData.current ? root.fg : root.dim
+          text: "Show hidden (" + parent.hidden + ")"
+          color: root.dim
           font.family: root.fontFamily
           font.pixelSize: Style.font.caption
         }
-        MouseArea {
-          id: optionMouse
-          anchors.fill: parent
-          hoverEnabled: true
-          cursorShape: Qt.PointingHandCursor
-          onClicked: root.choose(picker.server, option.modelData.args)
+        ToggleSwitch {
+          id: showHiddenSwitch
+          anchors.right: parent.right
+          anchors.verticalCenter: parent.verticalCenter
+          trackHeight: Style.space(16)
+          checked: root.pickerShowHidden
+          foreground: root.fg
+          onToggled: root.pickerShowHidden = !root.pickerShowHidden
         }
+      }
+    }
+
+    // The app window switch: the edited choice has an installation. It
+    // stores at once: the same installation and profile, with or without
+    // --app.
+    Item {
+      visible: picker.own !== null && picker.own.install !== "system"
+      width: parent.width
+      height: Math.max(appText.implicitHeight, appSwitch.height) + Style.space(8)
+      Text {
+        id: appText
+        anchors.left: parent.left
+        anchors.leftMargin: Style.space(6)
+        anchors.right: appSwitch.left
+        anchors.verticalCenter: parent.verticalCenter
+        elide: Text.ElideRight
+        textFormat: Text.PlainText
+        text: "Open in an app window"
+        color: root.fg
+        font.family: root.fontFamily
+        font.pixelSize: Style.font.caption
+      }
+      ToggleSwitch {
+        id: appSwitch
+        anchors.right: parent.right
+        anchors.rightMargin: Style.space(6)
+        anchors.verticalCenter: parent.verticalCenter
+        trackHeight: Style.space(16)
+        checked: picker.own !== null && picker.own.app === true
+        foreground: root.fg
+        onToggled: root.act(["browser-app"].concat(root.selector(picker.server), [checked ? "off" : "on"]))
       }
     }
 
@@ -302,13 +804,6 @@ Panel {
       Chip {
         label: "done"
         onClicked: root.pickerServer = ""
-      }
-      // Beside a chosen browser only: the system's opener has no app windows.
-      Chip {
-        visible: picker.own !== null && picker.own.install !== "system"
-        label: picker.own !== null && picker.own.app === true ? "app window: on" : "app window: off"
-        onClicked: root.act(["browser-app"].concat(root.selector(picker.server),
-          [picker.own !== null && picker.own.app === true ? "off" : "on"]))
       }
     }
   }
@@ -329,8 +824,8 @@ Panel {
     PanelKeyCatcher {
       id: keyCatcher
       anchors.fill: parent
-      // Keys go to the address field while it has focus.
-      blocked: connectField.activeFocus
+      // Keys go to the address field, or the picker's filter, while it has focus.
+      blocked: connectField.activeFocus || root.filterFocused
       onCloseRequested: root.close()
       onTabRequested: function (direction) { root.switchPanel(direction) }
 
@@ -384,6 +879,33 @@ Panel {
             anchors.right: parent.right
             anchors.verticalCenter: parent.verticalCenter
             spacing: Style.space(6)
+            // The default choice: release notes, and the servers without a
+            // choice of their own. Its corner mark shows its own app window
+            // setting, which those servers inherit.
+            Item {
+              visible: root.browserCapable && root.pendingLogin === null && !root.connectShown
+              width: Style.space(22)
+              height: width
+              anchors.verticalCenter: parent.verticalCenter
+              Avatar {
+                anchors.fill: parent
+                size: parent.width
+                choice: root.resolvedChoice("default")
+                showApp: root.defaultChoice() !== null && root.defaultChoice().app === true
+              }
+              MouseArea {
+                id: defaultAvatarMouse
+                anchors.fill: parent
+                hoverEnabled: true
+                cursorShape: Qt.PointingHandCursor
+                onClicked: root.togglePicker("default")
+              }
+              PanelToolTip {
+                visible: defaultAvatarMouse.containsMouse
+                text: root.defaultTooltip()
+                fontFamily: root.fontFamily
+              }
+            }
             Chip {
               label: root.hostWidget && root.hostWidget.verifying ? "verifying…" : "verify"
               visible: root.servers.length > 0
@@ -399,6 +921,13 @@ Panel {
         }
 
         PanelSeparator { width: parent.width }
+
+        Loader {
+          active: root.browserCapable && root.pickerServer === "default" && root.pendingLogin === null && !root.connectShown
+          visible: active
+          width: parent.width
+          sourceComponent: Component { BrowserPicker { server: "default" } }
+        }
 
         Text {
           visible: root.hostWidget ? root.hostWidget.verifyError !== "" : false
@@ -536,9 +1065,10 @@ Panel {
           }
         }
 
-        // ---- Sessions. The host name opens that server's dashboard; "⋯"
-        // shows the row's other actions: dashboard, copy address, signing
-        // in again from another device, and log out.
+        // ---- Sessions. The host name opens that server's dashboard; the
+        // avatar shows where its links open and opens the picker; "⋯" shows
+        // the row's rarer actions: dashboard, copy address, signing in again
+        // from another device, and log out.
         Repeater {
           model: root.servers
           delegate: Column {
@@ -571,7 +1101,7 @@ Panel {
               Column {
                 anchors.left: parent.left
                 anchors.leftMargin: Style.space(18)
-                anchors.right: rowChips.left
+                anchors.right: rowAvatar.left
                 anchors.rightMargin: Style.space(8)
                 anchors.verticalCenter: parent.verticalCenter
                 spacing: Style.space(2)
@@ -611,6 +1141,36 @@ Panel {
                     : root.dim
                   font.family: root.fontFamily
                   font.pixelSize: Style.font.caption
+                }
+              }
+
+              // Where this server's links open: its own choice, else the
+              // default, else the system's. Clicking opens the picker.
+              Item {
+                id: rowAvatar
+                visible: root.browserCapable
+                width: visible ? Style.space(24) : 0
+                height: Style.space(24)
+                anchors.right: rowChips.left
+                anchors.rightMargin: visible ? Style.space(8) : 0
+                anchors.verticalCenter: parent.verticalCenter
+                Avatar {
+                  anchors.fill: parent
+                  size: parent.width
+                  choice: root.resolvedChoice(sessionRow.modelData.server)
+                  showApp: choice.app === true
+                }
+                MouseArea {
+                  id: rowAvatarMouse
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: root.togglePicker(sessionRow.modelData.server)
+                }
+                PanelToolTip {
+                  visible: rowAvatarMouse.containsMouse
+                  text: root.rowTooltip(sessionRow.modelData.server)
+                  fontFamily: root.fontFamily
                 }
               }
 
@@ -670,18 +1230,13 @@ Panel {
                 visible: root.servers.length > 1
                 onClicked: { root.act(["web", sessionRow.modelData.server]); root.close() }
               }
-              // Which browser profile opens this server's links.
-              Chip {
-                label: "open in"
-                visible: root.browserCapable
-                onClicked: root.pickerServer = root.pickerServer === sessionRow.modelData.server ? "" : sessionRow.modelData.server
-              }
             }
 
-            BrowserPicker {
-              visible: sessionRow.expanded && root.browserCapable && root.pickerServer === sessionRow.modelData.server
+            Loader {
+              active: root.browserCapable && root.pickerServer === sessionRow.modelData.server
+              visible: active
               width: parent.width
-              server: sessionRow.modelData.server
+              sourceComponent: Component { BrowserPicker { server: sessionRow.modelData.server } }
             }
           }
         }
@@ -697,39 +1252,6 @@ Panel {
             label: "add server"
             onClicked: root.startConnect()
           }
-        }
-
-        // ---- The default browser choice: release notes, and the servers
-        // without a choice of their own.
-        Item {
-          visible: root.browserCapable && root.pendingLogin === null && !root.connectShown
-          width: parent.width
-          height: Math.max(defaultText.implicitHeight, defaultChip.implicitHeight)
-          Text {
-            id: defaultText
-            anchors.left: parent.left
-            anchors.right: defaultChip.left
-            anchors.rightMargin: Style.space(8)
-            anchors.verticalCenter: parent.verticalCenter
-            elide: Text.ElideRight
-            textFormat: Text.PlainText
-            text: "Default browser: " + root.choiceText(root.defaultChoice())
-            color: root.dim
-            font.family: root.fontFamily
-            font.pixelSize: Style.font.caption
-          }
-          Chip {
-            id: defaultChip
-            anchors.right: parent.right
-            anchors.verticalCenter: parent.verticalCenter
-            label: "change"
-            onClicked: root.pickerServer = root.pickerServer === "default" ? "" : "default"
-          }
-        }
-        BrowserPicker {
-          visible: root.browserCapable && root.pickerServer === "default" && root.pendingLogin === null && !root.connectShown
-          width: parent.width
-          server: "default"
         }
 
         // ---- No sessions: install or update the CLI, or log in again.

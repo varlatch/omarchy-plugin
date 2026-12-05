@@ -137,6 +137,23 @@ BarWidget {
     }
     onLoadFailed: root.browserInfo = null
   }
+  // Profiles hidden from the panel's full list and the menu: pairs of
+  // installation ID and directory key, the plugin's own display preference
+  // (browser-hide / browser-unhide; the CLI's settings are not touched).
+  property var hiddenPairs: []
+  FileView {
+    id: hiddenFile
+    path: Quickshell.env("HOME") + "/.local/state/varlatch-omarchy/hidden.json"
+    watchChanges: true
+    printErrors: false
+    onFileChanged: reload()
+    onLoaded: {
+      var doc = null
+      try { doc = JSON.parse(text()) } catch (e) {}
+      root.hiddenPairs = Array.isArray(doc) ? doc : []
+    }
+    onLoadFailed: root.hiddenPairs = []
+  }
   readonly property bool browserCapable: cliBrowser && browserInfo !== null && browserInfo.capable === true
     && browserInfo.version === cliVersion && sessionState !== "unavailable" && sessionState !== "unsupported"
   function refreshBrowsers() { if (browserCapable) Quickshell.execDetached([menuHelper, "browser-info"]) }
@@ -471,16 +488,21 @@ BarWidget {
       panelLoader.item.open()
       panelLoader.item.expandedServer = server
     }
-    // Open the panel on a server's "open in" choice ("default" for the
-    // default one), for checks.
+    // Open the panel on a server's browser picker ("default" for the
+    // default one), for checks; showAllProfiles also opens its full list.
     function showPicker(server: string): void {
       if (!panelLoader.item) return
       panelLoader.item.open()
-      if (server !== "default") panelLoader.item.expandedServer = server
       panelLoader.item.pickerServer = server
     }
+    function showAllProfiles(server: string): void {
+      if (!panelLoader.item) return
+      panelLoader.item.open()
+      panelLoader.item.pickerServer = server
+      panelLoader.item.pickerAll = true
+    }
     function debugState(): string {
-      return JSON.stringify({ sessionState: root.sessionState, servers: root.servers, pendingLogin: root.pendingLogin, cliVersion: root.cliVersion, cliInstall: root.cliInstall, browserCapable: root.browserCapable, pickerServer: panelLoader.item ? panelLoader.item.pickerServer : "", latestVersion: root.latestVersion, updateAvailable: root.updateAvailable, errorDetail: root.errorDetail, opened: root.opened, hasPanel: !!panelLoader.item, connecting: panelLoader.item ? panelLoader.item.connecting : false, connectFocused: panelLoader.item ? panelLoader.item.connectFocused : false, expandedServer: panelLoader.item ? panelLoader.item.expandedServer : "", loadedVersion: root.loadedVersion, installedVersion: root.installedVersion, pluginUpdated: root.pluginUpdated })
+      return JSON.stringify({ sessionState: root.sessionState, servers: root.servers, pendingLogin: root.pendingLogin, cliVersion: root.cliVersion, cliInstall: root.cliInstall, browserCapable: root.browserCapable, pickerServer: panelLoader.item ? panelLoader.item.pickerServer : "", pickerAll: panelLoader.item ? panelLoader.item.pickerAll : false, hiddenCount: root.hiddenPairs.length, avatarsChecked: panelLoader.item ? Object.keys(panelLoader.item.avatarOk).length : 0, latestVersion: root.latestVersion, updateAvailable: root.updateAvailable, errorDetail: root.errorDetail, opened: root.opened, hasPanel: !!panelLoader.item, connecting: panelLoader.item ? panelLoader.item.connecting : false, connectFocused: panelLoader.item ? panelLoader.item.connectFocused : false, expandedServer: panelLoader.item ? panelLoader.item.expandedServer : "", loadedVersion: root.loadedVersion, installedVersion: root.installedVersion, pluginUpdated: root.pluginUpdated })
     }
   }
 

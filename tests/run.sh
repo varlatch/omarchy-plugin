@@ -100,7 +100,7 @@ EOF
   MENU="$T/.config/omarchy/extensions/omarchy-menu.jsonc"
   widget '{}'
   unset FAKE_VERSION FAKE_WAIT FAKE_CHOICE FAKE_LOGIN_RC FAKE_LOGIN_SLEEP FAKE_START_FAIL \
-    FAKE_OPENED FAKE_SET_FAIL FAKE_TAG FAKE_LATEST FAKE_CURL_FAIL FAKE_SUMS_STATUS FAKE_SERVER_VERSION FAKE_STDERR FAKE_STATUS_FAIL FAKE_STATUS_SLEEP VARLATCH_SERVER
+    FAKE_OPENED FAKE_SET_FAIL FAKE_LIST_FAIL FAKE_NO_AVATARS FAKE_TAG FAKE_LATEST FAKE_CURL_FAIL FAKE_SUMS_STATUS FAKE_SERVER_VERSION FAKE_STDERR FAKE_STATUS_FAIL FAKE_STATUS_SLEEP VARLATCH_SERVER
 }
 
 # The widget's entry in shell.json: the fake CLI plus the given settings.
@@ -772,7 +772,7 @@ export FAKE_VERSION=0.58.0
 : > "$T/calls.log"
 check "a CLI with browser: detected" "\"\$H\" version-info | jq -e '.browser == true' >/dev/null"
 check "its installations, profiles and choices are read" \
-  "jq -e '.capable and .version == \"0.58.0\" and (.installations | length == 2) and (.installations[0].profiles[1] == {directory: \"Profile 1\", localName: \"Jeremy\", account: \"work@example.com\"}) and .servers[\"https://vl.example.com\"].source == \"system\" and .default.source == \"system\"' '$B' >/dev/null" "$(cat "$B")"
+  "jq -e '.capable and .version == \"0.58.0\" and (.installations | length == 2) and (.installations[0].profiles[1] | {directory, localName, account} == {directory: \"Profile 1\", localName: \"Jeremy\", account: \"work@example.com\"}) and .servers[\"https://vl.example.com\"].source == \"system\" and .default.source == \"system\"' '$B' >/dev/null" "$(cat "$B")"
 "$H" version-info >/dev/null; "$H" version-info >/dev/null
 check "asked once per CLI version" "[ \"\$(calls | grep -c 'cli help browser')\" -eq 1 ]" "$(calls)"
 : > "$T/calls.log"; "$H" web https://vl.example.com
@@ -797,10 +797,10 @@ check "choose a profile: browser set --server with its directory" \
   "calls | grep -qx 'cli browser set --server https://vl.example.com chrome --profile Profile 1' && jq -e '.servers[\"https://vl.example.com\"] == {install: \"chrome\", profile: \"Profile 1\"}' '$T/browser-settings.json' >/dev/null" "$(calls)"
 check "the cache follows" "jq -e '.servers[\"https://vl.example.com\"] | .source == \"server\" and .profile == \"Profile 1\" and .app == false' '$B' >/dev/null" "$(cat "$B")"
 check "menu: Open links in, the choice checked, the account told apart" \
-  "menu_has '(.[\"varlatch.openin0\"].description == \"Chrome · Jeremy · work@example.com (Profile 1)\") and (.[\"varlatch.openin0.i0p1\"] | .icon == \"\\uf00c\" and .label == \"Chrome · Jeremy · work@example.com (Profile 1)\") and (.[\"varlatch.openin0.i0p0\"].label == \"Chrome · Jeremy · me@example.com (Default)\") and (.[\"varlatch.openin0.inherit\"].icon == \"\\uf10c\") and .[\"varlatch.openin0.app\"].label == \"App window: off\"'" "$(menu_json | jq -c 'with_entries(select(.key | startswith("varlatch.openin")))')"
+  "menu_has '(.[\"varlatch.openin0\"].description == \"Chrome · Jeremy · work@example.com (Profile 1)\") and (.[\"varlatch.openin0.all.i0p1\"] | .icon == \"\\uf00c\" and .label == \"Chrome · Jeremy · work@example.com (Profile 1)\") and (.[\"varlatch.openin0.all.i0p0\"].label == \"Chrome · Jeremy · me@example.com (Default)\") and (.[\"varlatch.openin0.inherit\"].icon == \"\\uf10c\") and .[\"varlatch.openin0.app\"].label == \"App window: off\"'" "$(menu_json | jq -c 'with_entries(select(.key | startswith("varlatch.openin")))')"
 check "menu: every row has a glyph" "menu_has '[to_entries[] | select(.key | startswith(\"varlatch\")) | .value.icon] | all(. != \"\")'"
 # shellcheck disable=SC2034 # read by check
-action=$(menu_json | jq -r '.["varlatch.openin0.i0p1"].action')
+action=$(menu_json | jq -r '.["varlatch.openin0.all.i0p1"].action')
 check "menu: the profile row's action quotes its directory" \
   "python3 -c 'import shlex, sys; assert shlex.split(sys.argv[1])[1:] == [\"browser-choose\", \"--server\", \"https://vl.example.com\", \"chrome\", \"Profile 1\"]' \"\$action\"" "$action"
 "$H" browser-app --server https://vl.example.com on
@@ -873,6 +873,125 @@ check "never in a file: no temporary log, nothing left but the private record" \
 check "a failed sign-in's notice leaves the link out" \
   "calls | grep -q 'Sign-in to vl.example.com failed: .*no passkey' && ! calls | grep -q enroll" "$(calls | grep failed)"
 rm -f "$T/stub/jq"
+unset FAKE_VERSION
+
+# --------------------------------------------------------------------------
+section "avatars, the picker's order, hidden profiles (ADR-0073 Amendment 2)"
+new_home
+session https://vl.example.com false
+B="$S/browser.json"; HID="$S/hidden.json"
+PIC="$T/.config/google-chrome/Profile 1/Google Profile Picture.png"
+mkdir -p "$(dirname "$PIC")"
+printf '\x89PNG\r\n\x1a\n' > "$PIC"; head -c 100 /dev/zero >> "$PIC"
+export FAKE_VERSION=0.58.0
+"$H" version-info >/dev/null
+check "the cache keeps a picture's path and the colors, as #rrggbb" \
+  "jq -e --arg pic \"\$PIC\" '(.installations[0].profiles[1] | .avatar == \$pic and .color == \"#fbbc04\") and .installations[0].profiles[0].color == \"#1a73e8\" and (.installations[0].profiles[0] | has(\"avatar\") | not) and (.installations[1].profiles[0] | has(\"avatar\") or has(\"color\") | not)' '$B' >/dev/null" "$(cat "$B")"
+check "the cache is yours only" "[ \"\$(stat -c %a '$B')\" = 600 ]"
+FAKE_NO_AVATARS=1 "$H" browser-info
+check "an older CLI without pictures: no avatar or color, letters then" \
+  "jq -e '[.installations[].profiles[] | has(\"avatar\") or has(\"color\")] | any | not' '$B' >/dev/null" "$(cat "$B")"
+jq -n --arg home "$T" '{version: 1, installations: [{install: "chrome", profiles: [
+    {directory: "Default", localName: "a", avatar: "relative/Google Profile Picture.png", color: "red"},
+    {directory: "Profile 1", localName: "b", avatar: ($home + "/x/Other.png"), color: "#12345"},
+    {directory: "Profile 2", localName: "c", avatar: ($home + "/x\nGoogle Profile Picture.png"), color: 255},
+    {directory: "Profile 3", localName: "d", avatar: 7, color: "#ABCDEF"}]}]}' > "$T/browser-list.json"
+"$H" browser-info
+check "odd pictures and colors are left out" \
+  "jq -e '[.installations[0].profiles[] | has(\"avatar\")] == [false, false, false, false] and [.installations[0].profiles[] | .color] == [null, null, null, \"#abcdef\"]' '$B' >/dev/null" "$(cat "$B")"
+rm -f "$T/browser-list.json"
+REAL_JQ=$(command -v jq)
+printf '#!/bin/sh\nprintf "%%s\\n" "jq $*" >> "$HOME/argv.log"\nexec "%s" "$@"\n' "$REAL_JQ" > "$T/stub/jq"; chmod +x "$T/stub/jq"
+jq -n '[{install: "chrome", directory: "Profile 9"}]' > "$HID"
+"$H" browser-info; "$H" browser-hide chromium Default; "$H" sync-menu; "$H" avatar-check >/dev/null
+check "names, accounts and picture paths never reach a jq argument" \
+  "grep -q '^jq ' '$T/argv.log' && ! grep -qE 'me@example|work@example|Jeremy|Personal|google-chrome/Profile' '$T/argv.log'" "$(grep -E 'me@example|work@example|Jeremy|Personal|Picture' "$T/argv.log")"
+rm -f "$T/stub/jq" "$HID"; "$H" browser-info
+
+section "the load check before a picture is loaded (avatar-check)"
+check "a regular PNG named Google Profile Picture.png passes" \
+  "\"\$H\" avatar-check | jq -e --arg pic \"\$PIC\" '. == {(\$pic): true}' >/dev/null" "$("$H" avatar-check)"
+mv "$PIC" "$PIC.real"; ln -s "$PIC.real" "$PIC"
+check "a symlink does not" "\"\$H\" avatar-check | jq -e '. == {}' >/dev/null" "$("$H" avatar-check)"
+rm -f "$PIC"; head -c $((1024 * 1024 + 1)) /dev/zero > "$PIC"
+check "over 1 MiB does not" "\"\$H\" avatar-check | jq -e '. == {}' >/dev/null"
+rm -f "$PIC"; head -c $((1024 * 1024)) /dev/zero > "$PIC"
+check "exactly 1 MiB does" "\"\$H\" avatar-check | jq -e 'length == 1' >/dev/null"
+rm -f "$PIC"; mkdir "$PIC"
+check "a directory does not" "\"\$H\" avatar-check | jq -e '. == {}' >/dev/null"
+rmdir "$PIC"
+check "a missing file does not, and nothing is printed elsewhere" \
+  "[ \"\$(\"\$H\" avatar-check 2>&1)\" = '{}' ]"
+mv "$PIC.real" "$PIC"
+: > "$T/calls.log"; "$H" avatar-check >/dev/null
+check "the check runs no CLI and passes no path as an argument" "[ ! -s '$T/calls.log' ]" "$(calls)"
+
+section "the picker's order and storing"
+"$H" sync-menu
+check "menu order: inherit, system, in use, All profiles…, app window last" \
+  "menu_json | jq -e '[keys_unsorted[] | select(startswith(\"varlatch.openin0.\")) | select(test(\"^varlatch\\\\.openin0\\\\.[^.]+\$\"))] == [\"varlatch.openin0.inherit\", \"varlatch.openin0.system\", \"varlatch.openin0.all\"]' >/dev/null" \
+  "$(menu_json | jq -c '[keys_unsorted[] | select(startswith("varlatch.openin0."))]')"
+check "All profiles… lists every profile, then each browser's last used profile" \
+  "menu_json | jq -e '[keys_unsorted[] | select(startswith(\"varlatch.openin0.all.\"))] == [\"varlatch.openin0.all.i0p0\", \"varlatch.openin0.all.i0p1\", \"varlatch.openin0.all.i0\", \"varlatch.openin0.all.i1p0\", \"varlatch.openin0.all.i1\"]' >/dev/null && menu_has '.[\"varlatch.openin0.all.i0\"].label == \"Chrome · last used profile\"'"
+"$H" browser-choose --default chrome 'Profile 1'
+"$H" browser-app --default on
+: > "$T/calls.log"; "$H" browser-choose --server https://vl.example.com chrome Default
+check "a server's first pick stores no --app, even with the default's set" \
+  "calls | grep -qx 'cli browser set --server https://vl.example.com chrome --profile Default'" "$(calls)"
+check "in use: the default and the server's choice, then All profiles…, then the app window" \
+  "menu_json | jq -e '[keys_unsorted[] | select(test(\"^varlatch\\\\.openin0\\\\.[^.]+\$\"))] == [\"varlatch.openin0.inherit\", \"varlatch.openin0.system\", \"varlatch.openin0.u0\", \"varlatch.openin0.u1\", \"varlatch.openin0.all\", \"varlatch.openin0.app\"]' >/dev/null && menu_has '(.[\"varlatch.openin0.u0\"].label == \"Chrome · Jeremy · work@example.com (Profile 1)\") and (.[\"varlatch.openin0.u1\"] | .label == \"Chrome · Jeremy · me@example.com (Default)\" and .icon == \"\\uf00c\")'" \
+  "$(menu_json | jq -c '[keys_unsorted[] | select(startswith("varlatch.openin0."))]')"
+"$H" browser-choose --server https://vl.example.com chrome 'Profile 1'
+check "in use is deduplicated on installation and directory" \
+  "menu_has '(has(\"varlatch.openin0.u0\")) and (has(\"varlatch.openin0.u1\") | not) and .[\"varlatch.openin0.u0\"].icon == \"\\uf00c\"'"
+: > "$T/calls.log"; "$H" browser-choose --server https://vl.example.com chrome
+check "an installation without a profile: set without --profile" \
+  "calls | grep -qx 'cli browser set --server https://vl.example.com chrome' && jq -e '.servers[\"https://vl.example.com\"] == {install: \"chrome\"}' '$T/browser-settings.json' >/dev/null" "$(calls)"
+check "it is in use as one row, last used profile, marked" \
+  "menu_has '(.[\"varlatch.openin0.u1\"] | .label == \"Chrome · last used profile\" and .icon == \"\\uf00c\") and (.[\"varlatch.openin0.all.i0\"].icon == \"\\uf00c\") and .[\"varlatch.openin0.app\"].label == \"App window: off\"'" \
+  "$(menu_json | jq -c 'with_entries(select(.key | startswith("varlatch.openin0.")))')"
+: > "$T/calls.log"; "$H" browser-app --server https://vl.example.com on
+check "the app window switch on it: set again with --app and no --profile" \
+  "calls | grep -qx 'cli browser set --server https://vl.example.com chrome --app'" "$(calls)"
+: > "$T/calls.log"; "$H" browser-choose --server https://vl.example.com chromium Default
+check "picking another row keeps the edited choice's app flag" \
+  "calls | grep -qx 'cli browser set --server https://vl.example.com chromium --profile Default --app'" "$(calls)"
+"$H" browser-choose --server https://vl.example.com inherit
+"$H" browser-choose --default system
+
+section "hidden profiles"
+: > "$T/calls.log"; "$H" browser-hide chrome Default
+check "Hide keeps the pair, never a path, in the plugin's private state" \
+  "jq -e '. == [{install: \"chrome\", directory: \"Default\"}]' '$HID' >/dev/null && [ \"\$(stat -c %a '$HID')\" = 600 ] && ! calls | grep -q 'cli browser set'" "$(cat "$HID" 2>/dev/null)"
+check "the CLI's settings are unchanged" "! grep -q Default '$T/browser-settings.json'" "$(cat "$T/browser-settings.json")"
+check "hidden profiles leave the menu's full list" \
+  "menu_has '(has(\"varlatch.openin0.all.i0p0\") | not) and has(\"varlatch.openin0.all.i0p1\") and (has(\"varlatch.openindefault.all.i0p0\") | not)'"
+"$H" browser-hide chrome Default
+check "hiding twice keeps one pair" "jq -e 'length == 1' '$HID' >/dev/null"
+"$H" browser-choose --server https://vl.example.com chrome Default
+check "a choice in use is never hidden from the in-use part" \
+  "menu_has '(.[\"varlatch.openin0.u0\"] | .label == \"Chrome · Jeremy · me@example.com (Default)\" and .icon == \"\\uf00c\") and (has(\"varlatch.openin0.all.i0p0\") | not)'"
+"$H" browser-choose --server https://vl.example.com inherit
+"$H" browser-hide chrome 'Profile 1'; "$H" browser-unhide chrome 'Profile 1'
+check "Unhide brings it back" "jq -e '. == [{install: \"chrome\", directory: \"Default\"}]' '$HID' >/dev/null && menu_has 'has(\"varlatch.openin0.all.i0p1\")'"
+"$H" browser-hide chrome '../Default' && rc=0 || rc=$?
+"$H" browser-hide 'chrome x' Default && rc2=0 || rc2=$?
+check "other forms are refused" "[ $rc -eq 64 ] && [ $rc2 -eq 64 ] && jq -e 'length == 1' '$HID' >/dev/null"
+"$H" browser-hide chromium Default
+jq -n '[{install: "chrome", directory: "Default"}, {install: "chromium", directory: "Default"}, {install: "edge", directory: "Profile 4"}]' > "$HID"
+FAKE_LIST_FAIL="cannot read" "$H" browser-info
+check "a failed list drops no hidden pair" "jq -e 'length == 3' '$HID' >/dev/null" "$(cat "$HID")"
+printf 'not json\n' > "$T/browser-list.json"; "$H" browser-info
+check "nor does a list that is not JSON" "jq -e 'length == 3' '$HID' >/dev/null" "$(cat "$HID")"
+jq -n '{version: 1, installations: [{install: "chrome", profiles: [{directory: "Profile 1", localName: "x"}]}, {install: "chromium", profiles: []}]}' > "$T/browser-list.json"
+"$H" browser-info
+check "a successful list drops only a pair its installation no longer has" \
+  "jq -e '. == [{install: \"chromium\", directory: \"Default\"}, {install: \"edge\", directory: \"Profile 4\"}]' '$HID' >/dev/null" "$(cat "$HID")"
+rm -f "$T/browser-list.json"; "$H" browser-info
+check "a missing installation or an empty profile list changes nothing" "jq -e 'length == 2' '$HID' >/dev/null" "$(cat "$HID")"
+: > "$T/calls.log"; FAKE_OPENED=fallback "$H" web https://vl.example.com
+check "the fallback notice points at the row's picture" \
+  "calls | grep notify-send | grep -q 'Choose again from the server.s picture in the Varlatch panel'" "$(calls)"
 unset FAKE_VERSION
 
 echo

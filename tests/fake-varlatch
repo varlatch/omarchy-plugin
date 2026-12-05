@@ -9,7 +9,8 @@
 #
 # `browser` (ADR-0073) exists from version 0.58.0 (FAKE_VERSION=0.58.0):
 # `help browser` says so, `list` prints $HOME/browser-list.json (or two
-# Chrome profiles of the same local name and a Chromium one), `set` and
+# Chrome profiles of the same local name, one with a picture, and a
+# Chromium one; FAKE_LIST_FAIL makes it fail), `set` and
 # `unset` keep the choices in $HOME/browser-settings.json, and `open` reads
 # the link from stdin, records it in $HOME/opened.log and answers
 # FAKE_OPENED (chosen, system, fallback or none).
@@ -52,11 +53,21 @@ case "${1:-}" in
     [ -f "$settings" ] || echo '{"servers":{}}' > "$settings"
     case "$sub" in
       list)
+        [ -n "${FAKE_LIST_FAIL:-}" ] && { echo "varlatch browser list: $FAKE_LIST_FAIL" >&2; exit 1; }
         if [ -f "$HOME/browser-list.json" ]; then cat "$HOME/browser-list.json"; else
-          echo '{"version":1,"installations":[{"install":"chrome","profiles":[
-            {"directory":"Default","localName":"Jeremy","account":"me@example.com"},
-            {"directory":"Profile 1","localName":"Jeremy","account":"work@example.com"}]},
-            {"install":"chromium","profiles":[{"directory":"Default","localName":"Personal","account":""}]}]}'
+          # As CLIs with pictures print it (Amendment 2): `avatar` (the
+          # picture's absolute path) and `color`. FAKE_NO_AVATARS: as older
+          # CLIs, without them.
+          # (printf, not jq: tests watch jq's arguments.)
+          d0="" d1=""
+          if [ -z "${FAKE_NO_AVATARS:-}" ]; then
+            d0=',"color":"#1A73E8"'
+            d1=$(printf ',"avatar":"%s","color":"#fbbc04"' "$HOME/.config/google-chrome/Profile 1/Google Profile Picture.png")
+          fi
+          printf '{"version":1,"installations":[{"install":"chrome","profiles":[%s,%s]},%s]}\n' \
+            '{"directory":"Default","localName":"Jeremy","account":"me@example.com"'"$d0"'}' \
+            '{"directory":"Profile 1","localName":"Jeremy","account":"work@example.com"'"$d1"'}' \
+            '{"install":"chromium","profiles":[{"directory":"Default","localName":"Personal","account":""}]}'
         fi ;;
       show)
         jq -c --arg sel "$sel" --arg k "$key" '

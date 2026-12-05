@@ -569,31 +569,77 @@ obj_or() {
 }
 
 browser_refresh() {
-  local key version list def servers=() s shown="{}" new old
+  local key version list listrc=0 def servers=() s shown="{}" new old
   key=$(jq -r '.key // empty' "$BROWSER_FILE" 2>/dev/null || true)
   version=$(jq -r '.version // empty' "$BROWSER_FILE" 2>/dev/null || true)
   [ -n "$key" ] || return 1
-  list=$(run_cli browser list --json 2>/dev/null || true)
+  list=$(run_cli browser list --json 2>/dev/null) || listrc=$?
   def=$(run_cli browser show --default --json 2>/dev/null || true)
   mapfile -t servers < <(listed_servers)
   for s in "${servers[@]}"; do
     shown=$(jq -c --arg s "$s" --argjson v "$(run_cli browser show --server "$s" --json 2>/dev/null | obj_or null)" \
       '.[$s] = $v' <<<"$shown")
   done
-  new=$(jq -cn --arg k "$key" --arg v "$version" --argjson list "$(obj_or '{}' <<<"$list")" \
-      --argjson def "$(obj_or null <<<"$def")" --argjson servers "$shown" '
+  list=$(obj_or '' <<<"$list")
+  # Only a list that succeeded (exit 0, one JSON object) may drop hidden pairs.
+  if [ "$listrc" -eq 0 ] && [ -n "$list" ]; then hidden_prune "$list"; fi
+  [ -n "$list" ] || list="{}"
+  # A profile's picture: the path the CLI checked, kept only in this private
+  # file for the panel's own load check (avatar-check). A color is #rrggbb.
+  # The list (names, accounts, picture paths) goes to jq on its standard
+  # input, never as an argument.
+  new=$(jq -c --arg k "$key" --arg v "$version" \
+      --argjson def "$(obj_or null <<<"$def")" --argjson servers "$shown" '. as $list |
     def choice: if type == "object" and (.source | type) == "string" and (.install | type) == "string"
       then {source, install} + (if (.profile | type) == "string" then {profile} else {} end) + {app: (.app == true)}
       else null end;
+    def picture: if type == "string" and startswith("/") and endswith("/Google Profile Picture.png")
+        and (explode | any(. < 32 or . == 127) | not) and length <= 4096 then . else empty end;
     {key: $k, version: $v, capable: true,
      installations: [($list.installations // [])[]? | select((.install | type) == "string" and (.install | test("^[a-z]{1,32}$")))
        | {install, profiles: [(.profiles // [])[]? | select((.directory | type) == "string" and (.directory | test("^(Default|Profile [1-9][0-9]{0,3})$")))
-           | {directory, localName: (.localName // "" | tostring), account: (.account // "" | tostring)}]}],
+           | {directory, localName: (.localName // "" | tostring), account: (.account // "" | tostring)}
+             + ({avatar: (.avatar | picture)} // {})
+             + (if (.color | type) == "string" and (.color | test("^#[0-9a-fA-F]{6}$")) then {color: (.color | ascii_downcase)} else {} end)]}],
      default: ($def | choice),
-     servers: ($servers | map_values(choice))}')
+     servers: ($servers | map_values(choice))}' <<<"$list")
   old=$(jq -c . "$BROWSER_FILE" 2>/dev/null || true)
   [ "$new" = "$old" ] && return 0
   printf '%s\n' "$new" | write_state "$BROWSER_FILE"
+}
+
+# ---- Hidden profiles (ADR-0073 Amendment 2): a display preference of this
+# plugin only, kept in $HIDDEN_FILE as installation ID and directory key
+# pairs, never a path. The CLI's settings are not touched.
+HIDDEN_FILE="$STATE_DIR/hidden.json"
+
+# Edit the hidden pairs under a lock: $1 a jq filter that gives the new
+# array from the current one in $cur; the rest are jq's arguments. Its
+# input is this function's standard input.
+hidden_edit() {
+  mkdir -p "$STATE_DIR"
+  (
+    flock -w 10 8 || exit 1
+    local cur new
+    cur=$(jq -c 'if type == "array" then [.[] | select(type == "object" and (.install | type) == "string" and (.directory | type) == "string") | {install, directory}] else [] end' \
+      "$HIDDEN_FILE" 2>/dev/null || true)
+    [ -n "$cur" ] || cur="[]"
+    new=$(jq -c --argjson cur "$cur" "${@:2}" "$1") || exit 1
+    [ "$new" = "$cur" ] || printf '%s\n' "$new" | write_state "$HIDDEN_FILE"
+  ) 8>"$STATE_DIR/hidden.lock"
+}
+
+# Drop the hidden pairs whose profile is gone: only when this list ($1, from
+# a `browser list` that succeeded) has that installation with a non-empty
+# profile list without the directory. A missing installation or an empty
+# profile list changes nothing.
+hidden_prune() {
+  [ -f "$HIDDEN_FILE" ] || return 0
+  hidden_edit '. as $list |
+    def gone($p): [($list.installations // [])[]? | select(type == "object" and .install == $p.install)
+      | .profiles | select(type == "array" and length > 0)
+      | any(.[]; type == "object" and .directory == $p.directory) | not] | any;
+    [$cur[] | select(gone(.) | not)]' <<<"$1" || true
 }
 
 # Why the chosen browser was not used, from `browser open`'s reason.
@@ -631,7 +677,7 @@ open_link() {
       chosen | system) return 0 ;;
       fallback)
         reason=$(jq -r '.reason // empty' <<<"$out" 2>/dev/null || true)
-        notify "Opened in the default browser instead: $(fallback_reason "$reason"). Choose again in the panel, under ⋯, open in."
+        notify "Opened in the default browser instead: $(fallback_reason "$reason"). Choose again from the server's picture in the Varlatch panel."
         return 0 ;;
       none)
         notify-send -a Varlatch -u critical "Varlatch" "The link could not be opened: the default browser did not start."
@@ -962,6 +1008,51 @@ case "${1:-}" in
     fi
     browser_refresh || true
     "$0" sync-menu
+    ;;
+
+  browser-hide | browser-unhide)
+    # browser-hide <install> <directory>: leave that profile out of the
+    # panel's full list and the menu ("Hide"); browser-unhide brings it back.
+    [[ "${2:-}" =~ ^[a-z]{1,32}$ ]] && [[ "${3:-}" =~ ^(Default|Profile\ [1-9][0-9]{0,3})$ ]] || exit 64
+    if [ "$1" = browser-hide ]; then
+      filter='[$cur[] | select(.install != $i or .directory != $d)] + [{install: $i, directory: $d}]'
+    else
+      filter='[$cur[] | select(.install != $i or .directory != $d)]'
+    fi
+    hidden_edit "$filter" --arg i "$2" --arg d "$3" <<<null || exit 1
+    "$0" sync-menu
+    ;;
+
+  avatar-check)
+    # The panel's load check, run just before it loads profile pictures: of
+    # the picture paths in $BROWSER_FILE, the ones whose file name is exactly
+    # `Google Profile Picture.png` and that are, by lstat, a regular file
+    # (not a symlink) of at most 1 MiB. Prints {"<path>": true, ...} for the
+    # panel only; never to a log, a file or a notice.
+    python3 - "$BROWSER_FILE" <<'PY'
+import json, os, stat, sys
+NAME = "Google Profile Picture.png"
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        doc = json.load(f)
+except Exception:
+    doc = {}
+ok = {}
+installs = doc.get("installations") if isinstance(doc, dict) else None
+for i in installs if isinstance(installs, list) else []:
+    profiles = i.get("profiles") if isinstance(i, dict) else None
+    for p in profiles if isinstance(profiles, list) else []:
+        a = p.get("avatar") if isinstance(p, dict) else None
+        if not isinstance(a, str) or not os.path.isabs(a) or os.path.basename(a) != NAME:
+            continue
+        try:
+            st = os.lstat(a)
+        except (OSError, ValueError):
+            continue
+        if stat.S_ISREG(st.st_mode) and 0 < st.st_size <= 1024 * 1024:
+            ok[a] = True
+print(json.dumps(ok))
+PY
     ;;
 
   refresh)
@@ -1484,7 +1575,9 @@ if servers:
                 "description": "Dashboard", "action": helper("web", s["server"])}))
 # "Open in": which browser profile opens each server's links, and the
 # default for the rest (Varlatch ADR-0073), from the helper's browser.json.
-# Only with a CLI that has `browser`, for the version installed now.
+# Only with a CLI that has `browser`, for the version installed now. The
+# same choices, order and storing as the panel's picker (Amendment 2), with
+# glyphs instead of pictures, and without the profiles hidden in the panel.
 try:
     browsers = json.load(open(os.path.join(home, ".local/state/varlatch-omarchy/browser.json"), encoding="utf-8"))
 except Exception:
@@ -1494,7 +1587,15 @@ if not isinstance(browsers, dict):
 browser_ok = (browsers.get("capable") is True and not cli_missing
               and bool(ver.get("current")) and browsers.get("version") == ver.get("current"))
 installs = [i for i in (browsers.get("installations") or []) if isinstance(i, dict) and i.get("install")]
+try:
+    hidden_doc = json.load(open(os.path.join(home, ".local/state/varlatch-omarchy/hidden.json"), encoding="utf-8"))
+except Exception:
+    hidden_doc = []
+hidden = {(h.get("install"), h.get("directory")) for h in (hidden_doc if isinstance(hidden_doc, list) else [])
+          if isinstance(h, dict)}
+chosen = browsers.get("servers") if isinstance(browsers.get("servers"), dict) else {}
 INSTALL_NAMES = {"chrome": "Chrome", "chromium": "Chromium", "edge": "Edge", "brave": "Brave"}
+GLYPH_CURRENT, GLYPH_INHERIT, GLYPH_SYSTEM, GLYPH_PROFILE = "", "", "", ""
 
 def install_name(i):
     return INSTALL_NAMES.get(i, str(i))
@@ -1506,17 +1607,20 @@ def profile_text(install, directory):
         if i.get("install") != install:
             continue
         for p in i.get("profiles") or []:
-            if p.get("directory") == directory:
+            if isinstance(p, dict) and p.get("directory") == directory:
                 parts = [str(p.get("localName") or ""), str(p.get("account") or "")]
                 return " · ".join(x for x in parts if x) + f" ({directory})"
     return f"{directory} (not found here)"
 
+def row_label(install, directory):
+    if directory:
+        return install_name(install) + " · " + profile_text(install, directory)
+    return install_name(install) + " · last used profile"
+
 def choice_text(c):
     if not isinstance(c, dict) or c.get("install") == "system":
         return "System default"
-    text = install_name(c.get("install"))
-    if c.get("profile"):
-        text += " · " + profile_text(c.get("install"), c["profile"])
+    text = row_label(c.get("install"), c.get("profile"))
     if c.get("app"):
         text += " · app window"
     return text
@@ -1525,32 +1629,58 @@ def default_choice():
     d = browsers.get("default")
     return d if isinstance(d, dict) and d.get("source") == "default" else None
 
+def own_choice(server):
+    c = chosen.get(server)
+    return c if isinstance(c, dict) and c.get("source") == "server" else None
+
+def in_use():
+    # The default and every server's own choice, once per pair of
+    # installation and profile directory (no directory: the installation's
+    # last used profile). Shown even when hidden.
+    out, seen = [], set()
+    for c in [default_choice()] + [own_choice(s["server"]) for s in servers]:
+        if not isinstance(c, dict) or not isinstance(c.get("install"), str) or c.get("install") == "system":
+            continue
+        pair = (c["install"], c.get("profile") or None)
+        if pair not in seen:
+            seen.add(pair)
+            out.append(pair)
+    return out
+
 def picker(prefix, sel, own, inherit):
     # own: this entry's own choice; None means it inherits (a server) or
     # there is no default choice.
-    rows = []
-    if inherit:
-        rows.append(("inherit", "Inherit default", "inherit", None, own is None,
-                     choice_text(default_choice())))
-        system_now = own is not None and own.get("install") == "system"
-    else:
-        system_now = own is None
-    rows.append(("system", "System default", "system", None, system_now, "The system's default browser"))
-    for n, i in enumerate(installs):
-        profiles = [p for p in (i.get("profiles") or []) if isinstance(p, dict) and p.get("directory")]
-        if not profiles:
-            rows.append((f"i{n}", install_name(i["install"]) + " (last-used profile)", i["install"], None,
-                         own is not None and own.get("install") == i["install"] and not own.get("profile"), ""))
-        for m, p in enumerate(profiles):
-            rows.append((f"i{n}p{m}", install_name(i["install"]) + " · " + profile_text(i["install"], p["directory"]),
-                         i["install"], p["directory"], own is not None and own.get("install") == i["install"]
-                         and own.get("profile") == p["directory"], ""))
-    for key, label, install, directory, current, desc in rows:
-        entry = {"icon": "" if current else "", "label": label,
-                 "action": helper("browser-choose", *sel, install, *([directory] if directory else []))}
+    def current(install, directory):
+        return (own is not None and own.get("install") == install
+                and (own.get("profile") or None) == (directory or None))
+    def add(key, glyph, label, args, now, desc=""):
+        entry = {"icon": GLYPH_CURRENT if now else glyph, "label": label,
+                 "action": helper("browser-choose", *sel, *args)}
         if desc:
             entry["description"] = desc
         entries.append((f"{prefix}.{key}", entry))
+    if inherit:
+        add("inherit", GLYPH_INHERIT, "Inherit default", ("inherit",), own is None, choice_text(default_choice()))
+        system_now = own is not None and own.get("install") == "system"
+    else:
+        system_now = own is None
+    add("system", GLYPH_SYSTEM, "System default", ("system",), system_now, "The system's default browser")
+    for n, (install, directory) in enumerate(in_use()):
+        add(f"u{n}", GLYPH_PROFILE if directory else GLYPH_SYSTEM, row_label(install, directory),
+            (install,) + ((directory,) if directory else ()), current(install, directory), "In use")
+    if installs:
+        entries.append((f"{prefix}.all", {"icon": "", "label": "All profiles…",
+                                          "description": "Every browser profile on this machine"}))
+        for n, i in enumerate(installs):
+            profiles = [p for p in (i.get("profiles") or []) if isinstance(p, dict) and p.get("directory")]
+            for m, p in enumerate(profiles):
+                if (i["install"], p["directory"]) in hidden:
+                    continue
+                add(f"all.i{n}p{m}", GLYPH_PROFILE, row_label(i["install"], p["directory"]),
+                    (i["install"], p["directory"]), current(i["install"], p["directory"]))
+            add(f"all.i{n}", GLYPH_SYSTEM, row_label(i["install"], None), (i["install"],),
+                current(i["install"], None))
+    # The app window switch: for a choice with an installation only.
     if own is not None and own.get("install") != "system":
         on = own.get("app") is True
         entries.append((f"{prefix}.app", {"icon": "",
@@ -1559,11 +1689,9 @@ def picker(prefix, sel, own, inherit):
             "action": helper("browser-app", *sel, "off" if on else "on")}))
 
 if browser_ok and servers:
-    chosen = browsers.get("servers") if isinstance(browsers.get("servers"), dict) else {}
     for i, s in enumerate(servers):
-        c = chosen.get(s["server"])
-        own = c if isinstance(c, dict) and c.get("source") == "server" else None
-        entries.append((f"varlatch.openin{i}", {"icon": "",
+        own = own_choice(s["server"])
+        entries.append((f"varlatch.openin{i}", {"icon": "\uf0ac",
             "label": "Open links in" if len(servers) == 1 else f"Open {host(s['server'])} in",
             "description": choice_text(own) if own else "Inherit default: " + choice_text(default_choice())}))
         picker(f"varlatch.openin{i}", ("--server", s["server"]), own, True)
@@ -1572,7 +1700,7 @@ if browser_ok and servers:
         subprocess.Popen([bin_path, "browser-info"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
                          stderr=subprocess.DEVNULL, start_new_session=True)
 if browser_ok:
-    entries.append(("varlatch.openindefault", {"icon": "", "label": "Default browser",
+    entries.append(("varlatch.openindefault", {"icon": "\uf0ac", "label": "Default browser",
         "description": choice_text(default_choice()) + ", for release notes and servers without a choice"}))
     picker("varlatch.openindefault", ("--default",), default_choice(), False)
 
@@ -1632,7 +1760,7 @@ PY
     ;;
 
   *)
-    echo "Usage: varlatch-menu <has-credentials|status-notify|verify|notify-session <server> <state> <message>|login [server]|login-open [--system]|login-device [server]|login-cancel|login-check|logout [server]|web [server]|open-notes <version>|browser-info|browser-choose (--server <url>|--default) <choice>|browser-app (--server <url>|--default) <on|off>|refresh|plugin-info|notify-plugin-update <version>|sync-menu [--restart <version>]|version-info [--force|--max-age <s>]|notify-update <current> <latest> <install>|upgrade-cli [version]|install-cli>" >&2
+    echo "Usage: varlatch-menu <has-credentials|status-notify|verify|notify-session <server> <state> <message>|login [server]|login-open [--system]|login-device [server]|login-cancel|login-check|logout [server]|web [server]|open-notes <version>|browser-info|browser-choose (--server <url>|--default) <choice>|browser-app (--server <url>|--default) <on|off>|browser-hide <install> <directory>|browser-unhide <install> <directory>|avatar-check|refresh|plugin-info|notify-plugin-update <version>|sync-menu [--restart <version>]|version-info [--force|--max-age <s>]|notify-update <current> <latest> <install>|upgrade-cli [version]|install-cli>" >&2
     exit 1
     ;;
 esac

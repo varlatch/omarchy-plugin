@@ -120,21 +120,37 @@ server may live in another profile than the one your system opens. With a
 Varlatch CLI that has `varlatch browser` (it chooses among Chrome, Chromium,
 Edge and Brave profiles; see the CLI's
 [browser profiles page](https://github.com/varlatch/varlatch/blob/main/docs/reference/browser-profiles.md)),
-each row's **⋯** has **open in**:
+each server row shows where its links open: the profile's account picture,
+else a circle in the profile's color with its first letter, or a globe for
+the system's default browser. A small window mark in the corner means app
+window. Hover it for the browser, name and account; click it to choose:
 
-- **Inherit default**: the default choice below.
+- **Inherit default**: the default choice (servers only).
 - **System default**: the system's default browser, whatever the default
   choice says.
-- each browser profile, by its local name, the account it is signed in to,
-  and its directory (Chrome names a signed-in profile after its account, so
-  two profiles can share a local name).
+- the choices in use, by you or another server, first;
+- **All profiles…**: every profile, by its local name, the account it is
+  signed in to, and its directory (Chrome names a signed-in profile after
+  its account, so two profiles can share a local name), plus each
+  browser's last used profile. Type to filter. **hide** leaves a profile
+  out of this list and the menu; **Show hidden** brings it back with
+  **unhide**. A profile in use always shows.
 
-Beside a chosen profile, **app window** opens the server's own pages (the
+At the bottom, **Open in an app window** opens the server's own pages (the
 dashboard and the sign-in page) in a window without tabs or address bar,
-like Omarchy's web apps. **Default browser** under the sessions, with
-**change**, sets the choice for release notes and for servers without one
-of their own. The menu has the same choices, under **Open links in** and
-**Default browser**.
+like Omarchy's web apps. It stays on when you pick another profile. The
+picture in the panel's header sets the default choice the same way: for
+release notes (always a normal tab) and for servers without a choice of
+their own. The menu has the same choices, with glyphs instead of pictures
+and without hidden profiles, under **Open links in** and **Default
+browser**.
+
+Pictures are read from the profile's own directory only after a fresh
+check that the file is a regular file (not a link) of at most 1 MiB, are
+decoded in memory, and are never copied, cached on disk or logged. Hidden
+profiles are this plugin's own preference, kept as browser and directory
+pairs in `~/.local/state/varlatch-omarchy/hidden.json`; the CLI's settings
+do not change. A CLI without pictures shows the letters.
 
 The CLI keeps these choices (`varlatch browser set` and `unset`), so its own
 sign-in follows them too, and the plugin opens every dashboard, sign-in and
