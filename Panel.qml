@@ -304,6 +304,60 @@ Panel {
     Quickshell.execDetached([root.menuHelper].concat(args))
   }
 
+  // ---- Renewing a session from your phone (Varlatch ADR-0074). Each row's
+  // remoteRenewal comes from the status poll (filled in by the widget when
+  // the CLI left it out); renewal.json adds what runs now and the last
+  // answer's words. The helper does every step through the CLI.
+  readonly property bool rrCapable: hostWidget ? hostWidget.remoteRenewalCapable : false
+  readonly property bool rrCancel: rrCapable && !!hostWidget && hostWidget.cliRenewalCancel
+  function renewalRecord(server) { return hostWidget ? hostWidget.renewalOf(server) : ({}) }
+  // A journal's lastOutcome in plain words: the same words the helper
+  // gives an answer it saw (bin/varlatch-menu renewal_words).
+  function outcomeWords(o) {
+    var words = {
+      approved: "Renewed from another device",
+      denied: "Denied on the other device",
+      expired: "The request expired before anyone answered",
+      cancelled: "Request cancelled",
+      refused: "Refused",
+      capped: "Refused",
+      lapsed: "The approved session expired unused; sign in again",
+      "chain-ended": "Remote renewal ended; sign in again",
+      "sign-in-again": "Cannot renew remotely any more; sign in again",
+      replaced: "Approved after you signed in again; ending it"
+    }
+    return words[o] || String(o)
+  }
+  // "14:05" today, else "Dec 7 14:05"; empty for no time.
+  function clockText(iso) {
+    var t = Date.parse(iso || "")
+    if (!isFinite(t)) return ""
+    var d = new Date(t)
+    var hm = Qt.formatTime(d, "HH:mm")
+    return d.toDateString() === new Date(nowMs).toDateString() ? hm : Qt.formatDate(d, "MMM d") + " " + hm
+  }
+  // The row's last answer: the journal's lastOutcome (with the helper's
+  // words when it saw that answer for this credential), else a recent
+  // answer the journal does not keep (unreachable, a CLI failure). Nothing
+  // while a request or a confirmation waits.
+  function renewalLine(m, rec, busy) {
+    if (busy) return ""
+    var rr = m.remoteRenewal
+    var r = rec.result && rec.result.credentialId === (m.credentialId || null) ? rec.result : null
+    var mine = r && (r.kind === "renew" || r.kind === "cancel")
+    if (rr.lastOutcome !== null)
+      return mine && r.outcome === rr.lastOutcome && r.text ? String(r.text) : outcomeWords(rr.lastOutcome)
+    if (mine && r.outcome !== "approved" && nowMs / 1000 - r.at < 3600) return String(r.text || "")
+    return ""
+  }
+  // A recent failed on/off, in plain words.
+  function switchLine(m, rec) {
+    var r = rec.result
+    if (!r || (r.kind !== "enable" && r.kind !== "disable") || r.credentialId !== (m.credentialId || null)) return ""
+    if (r.code === 0 || nowMs / 1000 - r.at >= 3600) return ""
+    return String(r.text || "")
+  }
+
   // Browser sign-in closes the panel. The panel is a full-screen overlay
   // that holds keyboard focus, and left open it sits over the browser
   // window for the whole passkey sign-in, which is when the bar and the
@@ -374,6 +428,8 @@ Panel {
     property bool danger: false
     signal clicked()
     radius: Style.space(6)
+    // Disabled (enabled: false): dimmed, and its MouseArea takes no click.
+    opacity: enabled ? 1 : 0.45
     color: chipMouse.containsMouse ? Qt.alpha(danger ? root.urgent : root.fg, 0.18) : Qt.alpha(root.fg, 0.08)
     implicitWidth: chipText.implicitWidth + Style.space(16)
     implicitHeight: chipText.implicitHeight + Style.space(10)
@@ -1204,6 +1260,123 @@ Panel {
               }
             }
 
+            // ---- Renewing from another device (ADR-0074): a waiting
+            // request (click: its page, in the server's browser profile;
+            // cancel), an enrollment to confirm, a pending sign-out, the
+            // last answer, and ask on phone.
+            Column {
+              id: rrBlock
+              readonly property var m: sessionRow.modelData
+              readonly property var rr: m.remoteRenewal || ({ enrolled: false, pending: null, lastOutcome: null, retryAfter: null, chainEndPending: false })
+              readonly property var rec: root.renewalRecord(m.server)
+              readonly property var run: rec.run || null
+              readonly property bool confirming: !!run && run.kind === "enable"
+              readonly property bool waiting: !confirming && (rr.pending !== null || (!!run && run.kind === "renew"))
+              readonly property bool running: !!run && run.kind === "renew"
+              readonly property string line: root.renewalLine(m, rec, waiting || confirming)
+              readonly property string retryAfter: rr.retryAfter || (rec.result && rec.result.retryAfter) || ""
+              readonly property bool later: isFinite(Date.parse(retryAfter)) && Date.parse(retryAfter) > root.nowMs
+              readonly property bool canAsk: rr.enrolled && !waiting && !confirming && !rr.chainEndPending
+                && (rr.lastOutcome !== null || m.expired === true || m.state === "warning")
+              visible: root.rrCapable && (waiting || confirming || rr.chainEndPending || line !== "" || canAsk)
+              width: parent.width
+              leftPadding: Style.space(18)
+              spacing: Style.space(4)
+
+              Text {
+                visible: rrBlock.waiting || rrBlock.confirming
+                width: parent.width - parent.leftPadding
+                wrapMode: Text.WordWrap
+                textFormat: Text.PlainText
+                text: rrBlock.confirming ? "Confirm remote renewal on your phone, with a passkey"
+                  : "Waiting for approval on another device"
+                color: root.fg
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+                font.underline: rrPageMouse.containsMouse
+                MouseArea {
+                  id: rrPageMouse
+                  anchors.fill: parent
+                  hoverEnabled: true
+                  cursorShape: Qt.PointingHandCursor
+                  onClicked: { root.act(["renewal-open", rrBlock.m.server]); root.close() }
+                }
+              }
+              Text {
+                readonly property string until: rrBlock.confirming ? (rrBlock.run.expiresAt || "")
+                  : (rrBlock.rr.pending ? rrBlock.rr.pending.expiresAt || "" : "")
+                visible: (rrBlock.waiting || rrBlock.confirming) && root.clockText(until) !== ""
+                width: parent.width - parent.leftPadding
+                textFormat: Text.PlainText
+                text: (rrBlock.waiting && !rrBlock.running ? "Not waiting here any more · " : "")
+                  + "expires " + root.clockText(until)
+                color: root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+              }
+              Text {
+                visible: rrBlock.rr.chainEndPending
+                width: parent.width - parent.leftPadding
+                wrapMode: Text.WordWrap
+                textFormat: Text.PlainText
+                text: "Finishing sign-out when the server is reachable"
+                color: root.dim
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+              }
+              Text {
+                visible: rrBlock.line !== ""
+                width: parent.width - parent.leftPadding
+                wrapMode: Text.WordWrap
+                textFormat: Text.PlainText
+                text: rrBlock.line
+                color: root.amber
+                font.family: root.fontFamily
+                font.pixelSize: Style.font.caption
+              }
+              // Right to left: cancel ends up last on the line.
+              Flow {
+                width: parent.width - parent.leftPadding
+                layoutDirection: Qt.RightToLeft
+                spacing: Style.space(6)
+                Chip {
+                  label: "cancel"
+                  danger: true
+                  visible: rrBlock.waiting && root.rrCancel
+                  onClicked: root.act(["renew-cancel", rrBlock.m.server])
+                }
+                Chip {
+                  label: "stop"
+                  visible: rrBlock.confirming
+                  onClicked: root.act(["renewal-stop", rrBlock.m.server])
+                }
+                // The request waits, but nothing here waits for it (the
+                // wait ran out): wait again.
+                Chip {
+                  label: "keep waiting"
+                  visible: rrBlock.waiting && !rrBlock.running
+                  onClicked: root.act(["renew-remote", rrBlock.m.server])
+                }
+                Chip {
+                  label: "open page"
+                  visible: rrBlock.waiting || rrBlock.confirming
+                  onClicked: { root.act(["renewal-open", rrBlock.m.server]); root.close() }
+                }
+                Chip {
+                  label: "clean up now"
+                  visible: rrBlock.rr.chainEndPending
+                  onClicked: root.act(["renewal-cleanup"])
+                }
+                // Asking again by hand; not before the server's retryAfter.
+                Chip {
+                  label: rrBlock.later ? "ask on phone after " + root.clockText(rrBlock.retryAfter) : "ask on phone"
+                  visible: rrBlock.canAsk
+                  enabled: !rrBlock.later
+                  onClicked: root.act(["renew-remote", rrBlock.m.server])
+                }
+              }
+            }
+
             // Right-aligned and wrapping, so children are listed right to
             // left: log out ends up last on the line.
             Flow {
@@ -1239,6 +1412,67 @@ Panel {
                 label: "dashboard"
                 visible: root.servers.length > 1
                 onClicked: { root.act(["web", sessionRow.modelData.server]); root.close() }
+              }
+            }
+
+            // Remote renewal on or off for this session (ADR-0074). Turning
+            // it on shows the page to confirm on, above; turning it off
+            // while that waits stops waiting.
+            Item {
+              id: rrSwitchRow
+              readonly property var m: sessionRow.modelData
+              readonly property var rec: root.renewalRecord(m.server)
+              readonly property bool confirming: !!rec.run && rec.run.kind === "enable"
+              readonly property string note: root.switchLine(m, rec)
+              visible: sessionRow.expanded && root.rrCapable && m.expired !== true
+              width: parent.width
+              height: visible ? rrSwitchColumn.implicitHeight : 0
+              Column {
+                id: rrSwitchColumn
+                width: parent.width
+                spacing: Style.space(2)
+                Item {
+                  width: parent.width
+                  height: Math.max(rrSwitchText.implicitHeight, rrSwitch.height) + Style.space(4)
+                  Text {
+                    id: rrSwitchText
+                    anchors.left: parent.left
+                    anchors.leftMargin: Style.space(18)
+                    anchors.right: rrSwitch.left
+                    anchors.verticalCenter: parent.verticalCenter
+                    elide: Text.ElideRight
+                    textFormat: Text.PlainText
+                    text: "Remote renewal: " + (rrSwitchRow.confirming ? "confirming" : rrSwitchRow.m.remoteRenewal && rrSwitchRow.m.remoteRenewal.enrolled ? "on" : "off")
+                    color: root.fg
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                  }
+                  ToggleSwitch {
+                    id: rrSwitch
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    trackHeight: Style.space(16)
+                    checked: rrSwitchRow.confirming || (!!rrSwitchRow.m.remoteRenewal && rrSwitchRow.m.remoteRenewal.enrolled)
+                    foreground: root.fg
+                    onToggled: {
+                      var server = rrSwitchRow.m.server
+                      if (rrSwitchRow.confirming) root.act(["renewal-stop", server])
+                      else if (rrSwitchRow.m.remoteRenewal && rrSwitchRow.m.remoteRenewal.enrolled) root.act(["renewal-disable", server])
+                      else root.act(["renewal-enable", server])
+                    }
+                  }
+                }
+                Text {
+                  visible: rrSwitchRow.note !== ""
+                  width: parent.width
+                  leftPadding: Style.space(18)
+                  wrapMode: Text.WordWrap
+                  textFormat: Text.PlainText
+                  text: rrSwitchRow.note
+                  color: root.amber
+                  font.family: root.fontFamily
+                  font.pixelSize: Style.font.caption
+                }
               }
             }
 

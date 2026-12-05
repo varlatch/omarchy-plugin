@@ -1,8 +1,10 @@
 #!/usr/bin/env bash
 # Menu actions for the Varlatch omarchy plugin. Every read goes through
 # `varlatch status --json` (offline); the only network actions are the ones
-# the user explicitly clicks (login, logout, verify, update) and, with the
-# widget's checkUpdates setting on, a release check at most twice a day.
+# the user explicitly clicks (login, logout, verify, update), a remote
+# renewal request for a session the user enrolled for it (ADR-0074) once it
+# is about to expire, and, with the widget's checkUpdates setting on, a
+# release check at most twice a day.
 set -euo pipefail
 
 SHELL_JSON="$HOME/.config/omarchy/shell.json"
@@ -688,6 +690,226 @@ open_link() {
   xdg-open "$url" >/dev/null 2>&1 &
 }
 
+# ---- Renewing a session from your phone (Varlatch ADR-0074). The CLI does
+# every step: the plugin runs `session renew --remote`, `session
+# remote-renewal enable|disable` and `session cleanup`, reads where things
+# stand from `status --json` (its servers' `remoteRenewal`), and shows it.
+# The CLI's journal is the memory of what was asked; the plugin keeps only
+# what is running now (a waiting run's process) and the last answer's
+# words, in $RENEWAL_FILE. Neither holds a token: a request page holds no
+# secret. CLI output stays in memory; only stderr goes to a temporary file.
+RENEWAL_FILE="$STATE_DIR/renewal.json"
+RENEWAL_CLI_FILE="$STATE_DIR/renewal-cli.json"
+
+# True when this CLI has `session renew --remote`, `session
+# remote-renewal` and `session cleanup`: its help says so. Whether it lists
+# `--cancel` is kept too (renewal_cancel_capable): without it, no cancel.
+# Asked once per CLI version and command, cached in $RENEWAL_CLI_FILE, like
+# browser_capable. $1: the version, when already known.
+renewal_capable() {
+  local version=${1:-} key cached help capable=false cancel=false
+  [ -n "$version" ] || version=$(cli_version)
+  [ -n "$version" ] || return 1
+  key=$(browser_key "$version")
+  cached=$(jq -r --arg k "$key" 'select(.key == $k) | .capable | tostring' "$RENEWAL_CLI_FILE" 2>/dev/null || true)
+  case "$cached" in
+    true) return 0 ;;
+    false) return 1 ;;
+  esac
+  help=$(run_cli help session 2>/dev/null || true)
+  [[ "$help" == *"varlatch session renew --remote"* && "$help" == *"session remote-renewal enable"* \
+    && "$help" == *"session cleanup"* ]] && capable=true
+  [ "$capable" = true ] && [[ "$help" == *"--cancel"* ]] && cancel=true
+  mkdir -p "$STATE_DIR"
+  jq -n --arg k "$key" --arg v "$version" --argjson c "$capable" --argjson x "$cancel" \
+    '{key: $k, version: $v, capable: $c, cancel: $x}' | write_state "$RENEWAL_CLI_FILE"
+  [ "$capable" = true ]
+}
+# The CLI's help lists `session renew --remote --cancel` (after
+# renewal_capable has asked).
+renewal_cancel_capable() {
+  renewal_capable "${1:-}" || return 1
+  jq -e '.cancel == true' "$RENEWAL_CLI_FILE" >/dev/null 2>&1
+}
+
+# Edit $RENEWAL_FILE under a lock: $1 a jq filter on {servers: {...}}; the
+# rest are jq's arguments.
+renewal_edit() {
+  mkdir -p "$STATE_DIR"
+  (
+    flock -w 10 8 || exit 1
+    local cur new
+    cur=$(jq -c 'if type == "object" and (.servers | type) == "object" then . else {servers: {}} end' "$RENEWAL_FILE" 2>/dev/null || true)
+    [ -n "$cur" ] || cur='{"servers":{}}'
+    new=$(jq -c "${@:2}" "$1" <<<"$cur") || exit 1
+    [ "$new" = "$cur" ] || printf '%s\n' "$new" | write_state "$RENEWAL_FILE"
+  ) 8>"$STATE_DIR/renewal.lock"
+}
+
+# The running remote renewal step of a server ($1), when its process lives.
+renewal_run() {
+  local run pid boot
+  run=$(jq -c --arg s "$1" '.servers[$s].run // empty' "$RENEWAL_FILE" 2>/dev/null || true)
+  [ -n "$run" ] || return 1
+  pid=$(jq -r '.pid // empty' <<<"$run"); boot=$(jq -r '.boot // empty' <<<"$run")
+  [ -n "$pid" ] && { [ -z "$boot" ] || [ "$boot" = "$(boot_id)" ]; } && kill -0 "$pid" 2>/dev/null || return 1
+  printf '%s\n' "$run"
+}
+
+# A server's entry from `status --json`, with remoteRenewal filled in as the
+# CLI means a missing one: nothing enrolled, pending or recorded.
+server_entry() {
+  status_json | jq -c --arg s "$1" '[.servers[]? | select(.server == $s)] | first // empty
+    | .remoteRenewal = ((.remoteRenewal // {}) as $r | {enrolled: ($r.enrolled == true), pending: ($r.pending // null),
+        lastOutcome: ($r.lastOutcome // null), retryAfter: ($r.retryAfter // null), chainEndPending: ($r.chainEndPending == true)})' 2>/dev/null
+}
+
+# Seconds since the epoch of an ISO time; empty when it is not one.
+epoch_of() { [ -n "$1" ] && date -d "$1" +%s 2>/dev/null || true; }
+# "14:05", or "Jan 2 14:05" when not today, for a time shown to a person.
+clock_of() {
+  local at
+  at=$(epoch_of "$1"); [ -n "$at" ] || return 0
+  if [ "$(date -d "@$at" +%F)" = "$(date +%F)" ]; then date -d "@$at" +%H:%M; else date -d "@$at" '+%b %-d %H:%M'; fi
+}
+
+# Why the server refused a request, from the CLI's `rule`.
+rule_words() {
+  case "$1" in
+    blocked) echo "blocked by the server's admin" ;;
+    disabled) echo "remote renewal is off for this machine" ;;
+    cooldown) echo "a request was denied in the last hour" ;;
+    pending-quota) echo "three requests are already waiting" ;;
+    daily-quota) echo "ten requests in the last 24 hours" ;;
+    chain-cap) echo "renewals reached their maximum age; sign in again" ;;
+    already-renewed) echo "this session was already renewed once" ;;
+    not-activated) echo "the renewed session was not used yet" ;;
+    sign-in-again) echo "sign in again at this machine" ;;
+    not-enrolled) echo "this machine is not enrolled" ;;
+    not-renewable) echo "this session cannot be renewed remotely" ;;
+    superseded) echo "this session was already replaced by its renewal" ;;
+    identity-disabled) echo "the account is disabled" ;;
+    pending) echo "a request is already waiting" ;;
+    "") ;;
+    *) echo "$1" ;;
+  esac
+}
+
+# The last line of what the CLI said on stderr ($1, a file), shortened:
+# a summary, never the whole output.
+stderr_summary() {
+  local line
+  line=$(grep -v '^[[:space:]]' "$1" 2>/dev/null | grep -v '^$' | tail -n 1 || true)
+  [ -n "$line" ] || line=$(grep -v '^$' "$1" 2>/dev/null | tail -n 1 || true)
+  printf '%s' "${line:0:200}"
+}
+
+# A remote renewal answer in plain words: $1 outcome (from --json), $2 exit
+# code, $3 rule, $4 retryAfter, $5 the stderr file. The words the panel
+# shows for a journal's lastOutcome are the same (Panel.qml outcomeWords).
+renewal_words() {
+  local outcome=$1 code=$2 rule=$3 retry=$4 words=""
+  if [ -z "$outcome" ]; then
+    case "$code" in
+      0) outcome=approved ;; 69) outcome=unreachable ;; 75) outcome=pending ;; 77) outcome=denied ;;
+      78) outcome=agent-run ;; 79) outcome=refused ;; 80) outcome=expired ;; 81) outcome=cancelled ;;
+    esac
+  fi
+  case "$outcome" in
+    approved) words="Renewed from another device" ;;
+    pending) words="Still waiting for approval; the request stays open" ;;
+    denied) words="Denied on the other device" ;;
+    expired) words="The request expired before anyone answered" ;;
+    cancelled) words="Request cancelled" ;;
+    refused | capped)
+      words="Refused"
+      [ -n "$rule" ] && words+=": $(rule_words "$rule")"
+      [ -n "$retry" ] && words+="; ask again after $(clock_of "$retry")" ;;
+    lapsed) words="The approved session expired unused; sign in again" ;;
+    chain-ended) words="Remote renewal ended; sign in again" ;;
+    sign-in-again) words="Cannot renew remotely any more; sign in again" ;;
+    replaced) words="Approved after you signed in again; ending it" ;;
+    not-enrolled) words="Not enrolled for remote renewal" ;;
+    enrollment-unconfirmed) words="Remote renewal is not confirmed yet" ;;
+    chain-end-pending) words="Finishing an earlier sign-out first; clean up and ask again" ;;
+    not-signed-in) words="Not signed in" ;;
+    unreachable) words="Server unreachable; the request is kept" ;;
+    bad-proof) words="The server did not accept this machine's proof; check the clock" ;;
+    agent-run) words="Not available inside an agent-safe run" ;;
+    none) words="No request was waiting" ;;
+  esac
+  [ -n "$words" ] || words=$(stderr_summary "${5:-/dev/null}")
+  printf '%s' "${words:-The remote renewal failed (exit $code)}"
+}
+
+# Enabling's answer in plain words: $1 status, $2 exit code, $3 rule, $4 the
+# CLI's message, $5 the stderr file.
+enroll_words() {
+  local status=$1 code=$2 rule=$3 msg=$4 words=""
+  [ -n "$status" ] || { [ "$code" = 78 ] && status=agent-run; }
+  case "$status" in
+    confirmed | already-enrolled) words="Remote renewal is on" ;;
+    pending) words="Confirm on your phone with a passkey" ;;
+    cancelled) words="The enrollment was cancelled" ;;
+    expired) words="The confirmation expired; turn it on again" ;;
+    none) words="Nothing to confirm any more; turn it on again" ;;
+    token-entry) words="Not for a session signed in with a token; sign in at this machine first" ;;
+    oidc-entry) words="Not for an OIDC session; sign in at this machine first" ;;
+    no-sign-in-method) words="No sign-in method recorded for this session; sign in at this machine first" ;;
+    no-credential-id | not-signed-in) words="Sign in at this machine first" ;;
+    chain-end-pending) words="Finishing an earlier sign-out first; clean up and try again" ;;
+    staged-for-another-session) words="An enrollment for an earlier session is still open; log out and sign in again" ;;
+    agent-run) words="Not available inside an agent-safe run" ;;
+    refused)
+      if [ "$rule" = blocked ]; then words="Blocked by the server's admin"
+      elif [ -n "$rule" ]; then words="Refused: $(rule_words "$rule")"
+      elif [[ "$msg" == *"too old"* || "$msg" == *"older than this CLI"* ]]; then words="The server is too old for remote renewal"
+      else words="Refused by the server"; fi ;;
+    unreachable) words="Server unreachable; try again" ;;
+    bad-proof) words="The server did not accept this machine's proof; check the clock" ;;
+  esac
+  [ -n "$words" ] || words=$(stderr_summary "${5:-/dev/null}")
+  printf '%s' "${words:-Remote renewal could not be turned on (exit $code)}"
+}
+
+# Record a server's last answer ($2 kind, $3 outcome, $4 exit code, $5
+# words, $6 retryAfter, $7 the source credential id) and forget its run.
+renewal_result() {
+  renewal_edit '.servers[$s] = ((.servers[$s] // {}) | del(.run, .stopping)
+    | .result = {kind: $k, outcome: $o, code: ($c | tonumber), text: $t, retryAfter: (if $ra == "" then null else $ra end),
+                 credentialId: (if $id == "" then null else $id end), at: (now | floor)})' \
+    --arg s "$1" --arg k "$2" --arg o "$3" --arg c "$4" --arg t "$5" --arg ra "${6:-}" --arg id "${7:-}"
+}
+
+# Run the CLI ($@) in its own session, recording it as $RUN_SERVER's
+# running step of kind $RUN_KIND (with $RUN_URL and $RUN_EXPIRES), so
+# cancel can stop it. Its standard output comes back in $RUN_OUT through a
+# pipe, its exit code in $RUN_RC; stderr goes to $RUN_ERR.
+run_recorded() {
+  coproc RUNNER { exec setsid "${CLI[@]}" "$@" 2>"$RUN_ERR" </dev/null; }
+  local pid=$RUNNER_PID
+  exec 4<&"${RUNNER[0]}"
+  renewal_edit '.servers[$s] = ((.servers[$s] // {}) | .run = {kind: $k, pid: ($p | tonumber), boot: $b,
+      url: (if $u == "" then null else $u end), expiresAt: (if $e == "" then null else $e end)})' \
+    --arg s "$RUN_SERVER" --arg k "$RUN_KIND" --arg p "$pid" --arg b "$(boot_id)" --arg u "${RUN_URL:-}" --arg e "${RUN_EXPIRES:-}" || true
+  RUN_OUT=$(cat <&4)
+  exec 4<&-
+  RUN_RC=0; wait "$pid" 2>/dev/null || RUN_RC=$?
+}
+
+# The run was stopped by cancel or stop (which then say what happened).
+run_stopped() {
+  [ "$RUN_RC" -ge 128 ] && jq -e --arg s "$RUN_SERVER" '.servers[$s].stopping == true' "$RENEWAL_FILE" >/dev/null 2>&1
+}
+
+# Hold a server's remote renewal lock on fd 7 for the rest of the action:
+# one step per server at a time. $2: seconds to wait (0: do not wait).
+renewal_lock() {
+  mkdir -p "$STATE_DIR"
+  exec 7>"$STATE_DIR/renewal-$(printf '%s' "$1" | sha256sum | cut -c1-16).lock"
+  if [ "${2:-0}" -gt 0 ]; then flock -w "$2" 7; else flock -n 7; fi
+}
+
 case "${1:-}" in
   has-credentials)
     if show_localhost; then
@@ -1055,6 +1277,236 @@ print(json.dumps(ok))
 PY
     ;;
 
+  renew-remote)
+    # renew-remote <server> [--auto | --resume]: ask another signed-in
+    # device to approve a renewal of this machine's session, and wait for
+    # the answer (`session renew --remote --wait --json`; it resumes the
+    # request already sent, if any). The widget runs --resume at start-up
+    # for a waiting request, and --auto once per source credential when the
+    # session is expiring, or expired less than 24 hours ago, the machine
+    # is enrolled and the CLI's journal records no answer for that
+    # credential yet. Without a flag: "ask on phone". Every condition is
+    # read again here; the CLI's journal is the only memory of what was
+    # asked, so after any answer nothing asks again on its own.
+    server=${2:?server}
+    case "${3:-}" in
+      --auto) mode=auto ;; --resume) mode=resume ;; "") mode=manual ;; *) exit 64 ;;
+    esac
+    if ! renewal_capable; then
+      [ "$mode" = manual ] && notify "Asking on your phone needs a newer Varlatch CLI."
+      exit 0
+    fi
+    # One step per server: a run already waiting is the one to see through.
+    if ! renewal_lock "$server" 0; then
+      [ "$mode" = manual ] && notify "A remote renewal for $(host_of "$server") is already under way."
+      exit 0
+    fi
+    entry=$(server_entry "$server" || true)
+    [ -n "$entry" ] || exit 0
+    now=$(date +%s)
+    case "$mode" in
+      resume) jq -e '.remoteRenewal.pending != null' <<<"$entry" >/dev/null || exit 0 ;;
+      auto)
+        jq -e '.remoteRenewal | .enrolled and .pending == null and .lastOutcome == null and (.chainEndPending | not)' \
+          <<<"$entry" >/dev/null || exit 0
+        if jq -e '.expired == true' <<<"$entry" >/dev/null; then
+          at=$(epoch_of "$(jq -r '.expiresAt // empty' <<<"$entry")")
+          [ -n "$at" ] && [ $((now - at)) -le 86400 ] || exit 0
+        else
+          jq -e '.expiring == true' <<<"$entry" >/dev/null || exit 0
+        fi ;;
+      manual)
+        retry=$(jq -r '.remoteRenewal.retryAfter // empty' <<<"$entry")
+        at=$(epoch_of "$retry")
+        if [ -n "$at" ] && [ "$at" -gt "$now" ]; then
+          notify "You can ask again for $(host_of "$server") after $(clock_of "$retry")."
+          exit 0
+        fi ;;
+    esac
+    credential=$(jq -r '.credentialId // empty' <<<"$entry")
+    RUN_ERR=$(mktemp)
+    trap 'rm -f "$RUN_ERR"' EXIT
+    trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+    renewal_edit '.servers[$s] = ((.servers[$s] // {}) | del(.stopping))' --arg s "$server"
+    RUN_SERVER=$server RUN_KIND=renew
+    RUN_URL=$(jq -r '.remoteRenewal.pending.url // empty' <<<"$entry")
+    RUN_EXPIRES=$(jq -r '.remoteRenewal.pending.expiresAt // empty' <<<"$entry")
+    run_recorded session renew --remote --server "$server" --wait --json
+    # Cancel stopped it, and says what happened.
+    run_stopped && exit 0
+    doc=$(jq -c 'select(type == "object")' <<<"$RUN_OUT" 2>/dev/null | tail -n 1 || true)
+    outcome=$(jq -r '.outcome // empty' <<<"$doc" 2>/dev/null || true)
+    if [ -n "$doc" ] && [ -z "$outcome" ]; then
+      # Another varlatch process has the request: it answers.
+      renewal_edit 'del(.servers[$s].run)' --arg s "$server"
+      exit 0
+    fi
+    rule=$(jq -r '.rule // empty' <<<"$doc" 2>/dev/null || true)
+    retry=$(jq -r '.retryAfter // empty' <<<"$doc" 2>/dev/null || true)
+    words=$(renewal_words "$outcome" "$RUN_RC" "$rule" "$retry" "$RUN_ERR")
+    renewal_result "$server" renew "${outcome:-error}" "$RUN_RC" "$words" "$retry" "$credential"
+    host=$(host_of "$server")
+    case "$RUN_RC:$outcome" in
+      0:approved) notify "Renewed your session on $host from another device." ;;
+      75:* | 69:*) notify "Remote renewal for $host: $words." ;;
+      *) notify-send -a Varlatch -u critical "Varlatch" "Remote renewal for $host: $words." ;;
+    esac
+    refresh_widget
+    ;;
+
+  renew-cancel)
+    # Cancel a server's waiting renewal request: stop the run waiting for
+    # it first, then `session renew --remote --cancel`.
+    server=${2:?server}
+    renewal_cancel_capable || { notify "Cancelling a remote renewal needs a newer Varlatch CLI."; exit 0; }
+    run=$(renewal_run "$server" || true)
+    if [ -n "$run" ]; then
+      renewal_edit '.servers[$s].stopping = true' --arg s "$server"
+      pid=$(jq -r '.pid' <<<"$run")
+      kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+    fi
+    host=$(host_of "$server")
+    if ! renewal_lock "$server" 15; then
+      notify-send -a Varlatch -u critical "Varlatch" "The renewal request for $host could not be cancelled: a step is still running. Try again."
+      exit 1
+    fi
+    credential=$(server_entry "$server" | jq -r '.credentialId // empty' 2>/dev/null || true)
+    RUN_ERR=$(mktemp)
+    trap 'rm -f "$RUN_ERR"' EXIT
+    out=$(run_cli session renew --remote --cancel --server "$server" --json 2>"$RUN_ERR") && rc=0 || rc=$?
+    outcome=$(jq -r 'select(type == "object") | .outcome // empty' <<<"$out" 2>/dev/null | tail -n 1 || true)
+    words=$(renewal_words "$outcome" "$rc" "" "" "$RUN_ERR")
+    renewal_result "$server" cancel "${outcome:-error}" "$rc" "$words" "" "$credential"
+    notify "Remote renewal for $host: $words."
+    refresh_widget
+    ;;
+
+  renewal-enable)
+    # Turn remote renewal on for a server's session: `session
+    # remote-renewal enable --no-wait --json` gives the page to confirm on,
+    # with a passkey; the panel shows it like a waiting request. Then the
+    # same command without --no-wait waits for the confirmation.
+    server=${2:?server}
+    renewal_capable || { notify "Remote renewal needs a newer Varlatch CLI."; exit 0; }
+    if ! renewal_lock "$server" 0; then
+      notify "A remote renewal step for $(host_of "$server") is already under way."
+      exit 0
+    fi
+    credential=$(server_entry "$server" | jq -r '.credentialId // empty' 2>/dev/null || true)
+    RUN_ERR=$(mktemp)
+    trap 'rm -f "$RUN_ERR"' EXIT
+    trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+    out=$(run_cli session remote-renewal enable --server "$server" --no-wait --json 2>"$RUN_ERR") && rc=0 || rc=$?
+    doc=$(jq -c 'select(type == "object")' <<<"$out" 2>/dev/null | tail -n 1 || true)
+    status=$(jq -r '.status // empty' <<<"$doc" 2>/dev/null || true)
+    url=$(jq -r '.url // empty' <<<"$doc" 2>/dev/null || true)
+    if [ "$rc" -eq 0 ] && [ "$status" = pending ] && [[ "$url" =~ ^https?:// ]]; then
+      renewal_edit '.servers[$s] = ((.servers[$s] // {}) | del(.stopping))' --arg s "$server"
+      RUN_SERVER=$server RUN_KIND=enable RUN_URL=$url
+      RUN_EXPIRES=$(jq -r '.expiresAt // empty' <<<"$doc")
+      run_recorded session remote-renewal enable --server "$server" --json
+      # Stopped from the panel: the enrollment stays staged in the CLI.
+      run_stopped && exit 0
+      rc=$RUN_RC
+      doc=$(jq -c 'select(type == "object")' <<<"$RUN_OUT" 2>/dev/null | tail -n 1 || true)
+      status=$(jq -r '.status // empty' <<<"$doc" 2>/dev/null || true)
+    fi
+    words=$(enroll_words "$status" "$rc" "$(jq -r '.rule // empty' <<<"$doc" 2>/dev/null)" \
+      "$(jq -r '.message // empty' <<<"$doc" 2>/dev/null)" "$RUN_ERR")
+    renewal_result "$server" enable "${status:-error}" "$rc" "$words" "" "$credential"
+    host=$(host_of "$server")
+    if [ "$rc" -eq 0 ] && [ "$status" != pending ]; then notify "$host: $words."
+    else notify-send -a Varlatch -u critical "Varlatch" "Remote renewal for $host: $words."; fi
+    refresh_widget
+    ;;
+
+  renewal-stop)
+    # Stop waiting for an enrollment's confirmation. The CLI keeps it
+    # staged: turning remote renewal on again resumes it.
+    server=${2:?server}
+    run=$(renewal_run "$server" || true)
+    [ -n "$run" ] && [ "$(jq -r '.kind' <<<"$run")" = enable ] || exit 0
+    renewal_edit '.servers[$s].stopping = true' --arg s "$server"
+    pid=$(jq -r '.pid' <<<"$run")
+    kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+    renewal_lock "$server" 15 || exit 1
+    renewal_edit '.servers[$s] |= ((. // {}) | del(.run, .stopping))' --arg s "$server"
+    refresh_widget
+    ;;
+
+  renewal-disable)
+    # Turn remote renewal off for a server's session: the server takes no
+    # more requests for it and closes the waiting ones.
+    server=${2:?server}
+    renewal_capable || exit 0
+    credential=$(server_entry "$server" | jq -r '.credentialId // empty' 2>/dev/null || true)
+    RUN_ERR=$(mktemp)
+    trap 'rm -f "$RUN_ERR"' EXIT
+    run_cli session remote-renewal disable --server "$server" >/dev/null 2>"$RUN_ERR" && rc=0 || rc=$?
+    case "$rc" in
+      0) words="Remote renewal is off" ;;
+      69) words="Server unreachable; remote renewal is unchanged" ;;
+      77) words="The stored session was not accepted; sign in again" ;;
+      78) words="Not available inside an agent-safe run" ;;
+      *)
+        if grep -q 'older than this CLI' "$RUN_ERR" 2>/dev/null; then words="The server is too old for remote renewal"
+        else words=$(stderr_summary "$RUN_ERR"); words=${words:-Remote renewal could not be turned off (exit $rc)}; fi ;;
+    esac
+    renewal_result "$server" disable "$([ "$rc" -eq 0 ] && echo off || echo error)" "$rc" "$words" "" "$credential"
+    host=$(host_of "$server")
+    if [ "$rc" -eq 0 ]; then notify "$host: $words."
+    else notify-send -a Varlatch -u critical "Varlatch" "Remote renewal for $host: $words."; fi
+    refresh_widget
+    ;;
+
+  renewal-cleanup)
+    # "Clean up now": finish ending earlier remote renewal chains, for
+    # every server (`session cleanup` takes no server).
+    renewal_capable || exit 0
+    RUN_ERR=$(mktemp)
+    trap 'rm -f "$RUN_ERR"' EXIT
+    out=$(run_cli session cleanup --json 2>"$RUN_ERR") && rc=0 || rc=$?
+    not_tip=$(jq -r '[.servers[]?.chainEnds[]? | select(.answer == "not-tip")] | length' <<<"$out" 2>/dev/null || echo 0)
+    too_old=$(jq -r '[.servers[]?.chainEnds[]? | select(.answer == "too-old")] | length' <<<"$out" 2>/dev/null || echo 0)
+    if [ "$rc" -eq 0 ]; then
+      notify "Earlier sign-outs are finished."
+    elif [ "${not_tip:-0}" -gt 0 ]; then
+      notify-send -a Varlatch -u critical "Varlatch" "A remote renewal chain has a newer session this machine does not hold: end it from the dashboard (Account, Sessions)."
+    elif [ "${too_old:-0}" -gt 0 ]; then
+      notify-send -a Varlatch -u critical "Varlatch" "The server is too old for remote renewal: end the earlier sessions from the dashboard (Account, Sessions)."
+    elif [ "$rc" -eq 69 ]; then
+      notify "The earlier sign-out is not finished yet: the server cannot be reached. The CLI tries again with every command."
+    else
+      words=$(stderr_summary "$RUN_ERR")
+      notify-send -a Varlatch -u critical "Varlatch" "Clean up failed: ${words:-exit $rc}"
+    fi
+    refresh_widget
+    ;;
+
+  renewal-open)
+    # A server's waiting request page, or the page to confirm remote
+    # renewal on, in the browser chosen for the server. The address holds
+    # no secret; it goes to the CLI on standard input all the same.
+    server=${2:?server}
+    url=$(renewal_run "$server" | jq -r '.url // empty' 2>/dev/null || true)
+    [ -n "$url" ] || url=$(server_entry "$server" | jq -r '.remoteRenewal.pending.url // empty' 2>/dev/null || true)
+    if ! [[ "$url" =~ ^https?:// ]]; then
+      notify "The request page is not known yet; try again in a moment."
+      exit 0
+    fi
+    printf '%s\n' "$url" | open_link server "$server"
+    ;;
+
+  renewal-check)
+    # Forget a recorded run whose process is gone (killed before it could
+    # clean up, or from before a reboot). The widget runs this on a poll
+    # while the state shows a run.
+    for s in $(jq -r '.servers // {} | to_entries[] | select(.value.run != null) | .key | @base64' "$RENEWAL_FILE" 2>/dev/null); do
+      s=$(printf '%s' "$s" | base64 -d)
+      renewal_run "$s" >/dev/null || renewal_edit '.servers[$s] |= ((. // {}) | del(.run))' --arg s "$s"
+    done
+    ;;
+
   refresh)
     refresh_widget
     ;;
@@ -1124,6 +1576,10 @@ PY
     # Whether this CLI has `browser` (asked once per CLI version).
     browser=false
     [ -n "$current" ] && browser_capable "$current" && browser=true
+    # Whether it has `session renew --remote` (ADR-0074; asked once too).
+    remote_renewal=false; renewal_cancel=false
+    [ -n "$current" ] && renewal_capable "$current" && remote_renewal=true
+    [ "$remote_renewal" = true ] && renewal_cancel_capable "$current" && renewal_cancel=true
     check=$(widget_setting checkUpdates off)
     latest=""; checked=0; attempted=0; notified=""
     if [ -f "$UPDATE_FILE" ]; then
@@ -1159,10 +1615,11 @@ PY
       --arg latest "$latest" --argjson available "$available" \
       --arg url "$([ -n "$latest" ] && release_url "$latest")" \
       --argjson checked "$checked" --argjson attempted "$attempted" --arg notified "$notified" \
-      --argjson browser "$browser" \
+      --argjson browser "$browser" --argjson rr "$remote_renewal" --argjson rrc "$renewal_cancel" \
       '{current: $current, install: $install, path: $path, checkUpdates: $check,
         latest: $latest, updateAvailable: $available, releaseUrl: $url,
-        checkedAt: $checked, attemptedAt: $attempted, notified: $notified, browser: $browser}' | tee "$UPDATE_FILE"
+        checkedAt: $checked, attemptedAt: $attempted, notified: $notified, browser: $browser,
+        remoteRenewal: $rr, remoteRenewalCancel: $rrc}' | tee "$UPDATE_FILE"
     ;;
 
   notify-update)
@@ -1550,6 +2007,69 @@ for i, s in enumerate(live):
         "label": "Renew session" if len(live) == 1 else f"Renew {host(s['server'])}",
         "description": f"{host(s['server'])}, {left(s, now)} · browser passkey sign-in",
         "action": helper("login", s["server"])}))
+# Renewing from your phone (ADR-0074), with a CLI that has `session renew
+# --remote` (version-info asks once per CLI version). The same states and
+# actions as the panel's rows: a waiting request (its page, cancel), an
+# enrollment to confirm, ask on phone, clean up, and the on/off switch.
+try:
+    renewal = json.load(open(os.path.join(home, ".local/state/varlatch-omarchy/renewal.json"), encoding="utf-8"))
+except Exception:
+    renewal = {}
+renewal_runs = renewal.get("servers") if isinstance(renewal, dict) and isinstance(renewal.get("servers"), dict) else {}
+try:
+    boot = open("/proc/sys/kernel/random/boot_id", encoding="utf-8").read().strip()
+except OSError:
+    boot = ""
+
+def renewal_run(server):
+    run = (renewal_runs.get(server) or {}).get("run")
+    if not isinstance(run, dict) or not isinstance(run.get("pid"), int) or run.get("boot") not in ("", None, boot):
+        return None
+    try:
+        os.kill(run["pid"], 0)
+    except (OSError, ValueError):
+        return None
+    return run
+
+def clock(at):
+    try:
+        dt = datetime.fromisoformat(str(at).replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return dt if dt > now else None
+
+if ver.get("remoteRenewal") is True and not cli_missing:
+    for i, s in enumerate(servers):
+        rr = s.get("remoteRenewal") if isinstance(s.get("remoteRenewal"), dict) else {}
+        run = renewal_run(s["server"])
+        h = host(s["server"])
+        on = "" if len(servers) == 1 else f" ({h})"
+        if run and run.get("kind") == "enable":
+            entries.append((f"varlatch.rrconfirm{i}", {"icon": "", "label": "Confirm remote renewal" + on,
+                "description": "Open the page and confirm with a passkey on your phone",
+                "action": helper("renewal-open", s["server"])}))
+        elif rr.get("pending") or (run and run.get("kind") == "renew"):
+            entries.append((f"varlatch.rrwait{i}", {"icon": "", "label": "Waiting for approval on another device",
+                "description": f"{h} · open the request page", "action": helper("renewal-open", s["server"])}))
+            if ver.get("remoteRenewalCancel") is True:
+                entries.append((f"varlatch.rrcancel{i}", {"icon": "", "label": "Cancel the renewal request" + on,
+                    "action": helper("renew-cancel", s["server"])}))
+        elif rr.get("enrolled") and (rr.get("lastOutcome") or s.get("expiring") or s.get("expired")):
+            later = clock(rr.get("retryAfter"))
+            entries.append((f"varlatch.rrask{i}", {"icon": "", "label": "Ask on phone" + on,
+                "description": f"{h} · after {later.astimezone().strftime('%H:%M')}" if later
+                    else f"{h} · approve a renewal on another device",
+                "action": helper("renew-remote", s["server"])}))
+        if rr.get("chainEndPending"):
+            entries.append((f"varlatch.rrcleanup{i}", {"icon": "", "label": "Clean up remote renewal" + on,
+                "description": "Finishing sign-out when the server is reachable",
+                "action": helper("renewal-cleanup")}))
+        if s.get("expired") is not True and not (run and run.get("kind") == "enable"):
+            enrolled = rr.get("enrolled") is True
+            entries.append((f"varlatch.rrswitch{i}", {"icon": "",
+                "label": "Remote renewal: " + ("on" if enrolled else "off") + on,
+                "description": "Renew this session from your phone" if not enrolled else "Turn it off for this session",
+                "action": helper("renewal-disable" if enrolled else "renewal-enable", s["server"])}))
 if servers:
     if len(servers) == 1:
         # Always name the server: the store may hold hidden (localhost)
@@ -1760,7 +2280,7 @@ PY
     ;;
 
   *)
-    echo "Usage: varlatch-menu <has-credentials|status-notify|verify|notify-session <server> <state> <message>|login [server]|login-open [--system]|login-device [server]|login-cancel|login-check|logout [server]|web [server]|open-notes <version>|browser-info|browser-choose (--server <url>|--default) <choice>|browser-app (--server <url>|--default) <on|off>|browser-hide <install> <directory>|browser-unhide <install> <directory>|avatar-check|refresh|plugin-info|notify-plugin-update <version>|sync-menu [--restart <version>]|version-info [--force|--max-age <s>]|notify-update <current> <latest> <install>|upgrade-cli [version]|install-cli>" >&2
+    echo "Usage: varlatch-menu <has-credentials|status-notify|verify|notify-session <server> <state> <message>|login [server]|login-open [--system]|login-device [server]|login-cancel|login-check|logout [server]|web [server]|open-notes <version>|browser-info|browser-choose (--server <url>|--default) <choice>|browser-app (--server <url>|--default) <on|off>|browser-hide <install> <directory>|browser-unhide <install> <directory>|avatar-check|renew-remote <server> [--auto|--resume]|renew-cancel <server>|renewal-enable <server>|renewal-stop <server>|renewal-disable <server>|renewal-cleanup|renewal-open <server>|renewal-check|refresh|plugin-info|notify-plugin-update <version>|sync-menu [--restart <version>]|version-info [--force|--max-age <s>]|notify-update <current> <latest> <install>|upgrade-cli [version]|install-cli>" >&2
     exit 1
     ;;
 esac

@@ -5,7 +5,8 @@
 # and the omarchy commands. Needs bash, jq, python3, Node.js 22 or newer (the
 # CLI up to 0.23 runs on it), and cc (to build tests/fake-native.c, a
 # stand-in for the native CLI); with qrencode installed, the QR code is
-# checked too.
+# checked too. tests/renewal-logic.js runs the QML's remote renewal
+# decisions under Node.js.
 #
 #   tests/run.sh
 set -uo pipefail
@@ -100,7 +101,8 @@ EOF
   MENU="$T/.config/omarchy/extensions/omarchy-menu.jsonc"
   widget '{}'
   unset FAKE_VERSION FAKE_WAIT FAKE_CHOICE FAKE_LOGIN_RC FAKE_LOGIN_SLEEP FAKE_START_FAIL \
-    FAKE_OPENED FAKE_SET_FAIL FAKE_LIST_FAIL FAKE_NO_AVATARS FAKE_TAG FAKE_LATEST FAKE_CURL_FAIL FAKE_SUMS_STATUS FAKE_SERVER_VERSION FAKE_STDERR FAKE_STATUS_FAIL FAKE_STATUS_SLEEP VARLATCH_SERVER
+    FAKE_OPENED FAKE_SET_FAIL FAKE_LIST_FAIL FAKE_NO_AVATARS FAKE_TAG FAKE_LATEST FAKE_CURL_FAIL FAKE_SUMS_STATUS FAKE_SERVER_VERSION FAKE_STDERR FAKE_STATUS_FAIL FAKE_STATUS_SLEEP VARLATCH_SERVER \
+    FAKE_RENEW FAKE_RENEW_SLEEP FAKE_ENABLE FAKE_CONFIRM FAKE_CONFIRM_SLEEP FAKE_CLEANUP_LEFT FAKE_AGENT_RUN FAKE_NO_CANCEL
 }
 
 # The widget's entry in shell.json: the fake CLI plus the given settings.
@@ -993,6 +995,240 @@ check "a missing installation or an empty profile list changes nothing" "jq -e '
 check "the fallback notice points at the row's picture" \
   "calls | grep notify-send | grep -q 'Choose again from the server.s picture in the Varlatch panel'" "$(calls)"
 unset FAKE_VERSION
+
+# --------------------------------------------------------------------------
+section "remote renewal (ADR-0074): capability and older CLIs"
+new_home
+R="$S/renewal.json"
+RR_ON='{"enrolled":true,"pending":null,"lastOutcome":null,"retryAfter":null,"chainEndPending":false}'
+PENDING='{"requestedAt":"2099-01-01T00:00:00Z","expiresAt":"2099-01-01T00:10:00Z","url":"https://vl.example.com/me/renewals/rr_1"}'
+# status.json with one session: <expired> <expiring> <remoteRenewal or null> [expiresAt]
+rr_status() {
+  jq -n --argjson e "$1" --argjson g "$2" --argjson rr "$3" --arg x "${4:-}" '{version: 1, repo: null, servers: [{
+    server: "https://vl.example.com", name: null, issuedAt: "2026-10-07T06:00:00Z",
+    expiresAt: (if $x != "" then $x elif $e then "2026-10-07T07:00:00Z" else "2099-01-01T00:00:00Z" end),
+    credentialId: "crd_1", expired: $e, expiring: $g} + (if $rr == null then {} else {remoteRenewal: $rr} end)]}' > "$T/status.json"
+}
+rr_field() { jq -c ".servers[0].remoteRenewal$1" "$T/status.json"; }
+result() { jq -r ".servers[\"https://vl.example.com\"].result$1" "$R" 2>/dev/null; }
+renews() { grep -c '^cli session renew --remote --server https://vl.example.com --wait --json$' "$T/calls.log" 2>/dev/null || true; }
+wait_run() { # <kind>
+  for _ in $(seq 1 50); do
+    jq -e --arg k "$1" '.servers["https://vl.example.com"].run.kind == $k' "$R" >/dev/null 2>&1 && return 0; sleep 0.1
+  done
+  return 1
+}
+SRV=https://vl.example.com
+
+export FAKE_VERSION=0.58.0
+rr_status false true "$RR_ON"
+: > "$T/calls.log"
+"$H" renew-remote "$SRV" --auto; "$H" renew-remote "$SRV" --resume
+check "an older CLI: no automatic run, nothing asked" "! calls | grep -q 'cli session'" "$(calls)"
+"$H" renew-remote "$SRV"
+check "an older CLI: ask on phone says it needs a newer CLI" "calls | grep -q 'notify-send.*needs a newer Varlatch CLI' && ! calls | grep -q 'cli session renew'" "$(calls)"
+check "version-info says no remote renewal" "\"\$H\" version-info | jq -e '.remoteRenewal == false' >/dev/null"
+"$H" sync-menu
+check "an older CLI: no remote renewal entries in the menu" \
+  "! menu_json | jq -e 'keys | any(test(\"^varlatch\\\\.rr\"))' >/dev/null" "$(menu_json | jq -c keys)"
+export FAKE_VERSION=0.59.0
+: > "$T/calls.log"
+check "a CLI with session renew --remote: version-info says so" "\"\$H\" version-info | jq -e '.remoteRenewal == true' >/dev/null"
+check "and that it has --cancel" "\"\$H\" version-info | jq -e '.remoteRenewalCancel == true' >/dev/null"
+"$H" version-info >/dev/null
+check "asked once per CLI version (help session)" "[ \"\$(calls | grep -c '^cli help session')\" = 1 ]" "$(calls)"
+
+section "remote renewal: automatic runs"
+rr_status false true null
+: > "$T/calls.log"
+"$H" renew-remote "$SRV" --auto; "$H" renew-remote "$SRV" --resume
+check "no remoteRenewal in status = not enrolled, nothing pending: no run" "! calls | grep -q 'cli session renew'" "$(calls)"
+rr_status false false "$RR_ON"
+"$H" renew-remote "$SRV" --auto
+check "enrolled but not expiring: no run" "! calls | grep -q 'cli session renew'" "$(calls)"
+rr_status false true "$RR_ON"
+FAKE_RENEW=deny "$H" renew-remote "$SRV" --auto
+check "expiring and enrolled, no answer recorded: one run, with --wait --json" "[ \"\$(renews)\" = 1 ]" "$(calls)"
+check "the denial is recorded for this credential, in plain words" \
+  "[ \"\$(result .text)\" = 'Denied on the other device' ] && [ \"\$(result .code)\" = 77 ] && [ \"\$(result .credentialId)\" = crd_1 ] && [ \"\$(result .run)\" = null ]" "$(cat "$R")"
+check "and notified as such" "calls | grep -q 'notify-send -a Varlatch -u critical Varlatch Remote renewal for vl.example.com: Denied on the other device.'" "$(calls)"
+check "the CLI's journal holds the outcome (lastOutcome)" "[ \"\$(rr_field .lastOutcome)\" = '\"denied\"' ]"
+"$H" renew-remote "$SRV" --auto; "$H" renew-remote "$SRV" --auto
+check "after an answer for this credential: never again on its own" "[ \"\$(renews)\" = 1 ]" "$(calls)"
+rr_status true false "$RR_ON" "$(date -u -d '-2 hours' +%Y-%m-%dT%H:%M:%S.000Z)"
+: > "$T/calls.log"; FAKE_RENEW=approve "$H" renew-remote "$SRV" --auto
+check "expired less than 24 hours ago: asks" "[ \"\$(renews)\" = 1 ] && [ \"\$(result .outcome)\" = approved ]" "$(calls)"
+check "approved: notified, recorded" "calls | grep -q 'notify-send -a Varlatch Varlatch Renewed your session on vl.example.com from another device.'" "$(calls)"
+rr_status true false "$RR_ON" "$(date -u -d '-25 hours' +%Y-%m-%dT%H:%M:%SZ)"
+: > "$T/calls.log"; "$H" renew-remote "$SRV" --auto
+check "expired over 24 hours ago: does not ask" "[ \"\$(renews)\" = 0 ]" "$(calls)"
+rr_status false true "$(jq -c '.chainEndPending = true' <<<"$RR_ON")"
+"$H" renew-remote "$SRV" --auto
+check "an earlier chain still being ended: does not ask" "[ \"\$(renews)\" = 0 ]" "$(calls)"
+rr_status false false "$(jq -c --argjson p "$PENDING" '.pending = $p' <<<"$RR_ON")"
+: > "$T/calls.log"; FAKE_RENEW=approve "$H" renew-remote "$SRV" --resume
+check "start-up with a waiting request: resumes it (whatever the expiry)" "[ \"\$(renews)\" = 1 ] && [ \"\$(result .outcome)\" = approved ]" "$(calls)"
+: > "$T/calls.log"; "$H" renew-remote "$SRV" --resume
+check "start-up with nothing waiting: nothing" "[ \"\$(renews)\" = 0 ]" "$(calls)"
+
+section "remote renewal: one run at a time, waiting, cancel"
+rr_status false true "$RR_ON"
+rm -f "$R"; : > "$T/calls.log"
+FAKE_RENEW=hang "$H" renew-remote "$SRV" --auto & bg=$!
+wait_run renew
+check "the waiting run is recorded with its process, no token" \
+  "jq -e '.servers[\"https://vl.example.com\"].run | .kind == \"renew\" and (.pid | type) == \"number\"' '$R' >/dev/null && ! grep -qi token '$R'" "$(cat "$R")"
+for _ in $(seq 1 30); do [ "$(rr_field .pending.url)" != null ] && break; sleep 0.1; done
+"$H" renew-remote "$SRV" --auto; "$H" renew-remote "$SRV" --resume; "$H" renew-remote "$SRV"
+check "no second concurrent run for the server" "[ \"\$(calls | grep -c '^renew-started')\" = 1 ]" "$(calls)"
+check "ask on phone while one waits says so" "calls | grep -q 'already under way'" "$(calls)"
+: > "$T/opened.log"; "$H" renewal-open "$SRV"
+check "clicking the waiting row opens the request page in the server's profile, from stdin" \
+  "grep -qx 'server https://vl.example.com https://vl.example.com/me/renewals/rr_1' '$T/opened.log' && calls | grep -qx 'cli browser open --server https://vl.example.com --url-stdin --json'" "$(calls; cat "$T/opened.log")"
+: > "$T/calls.log"; "$H" renew-cancel "$SRV"
+for _ in $(seq 1 50); do kill -0 "$bg" 2>/dev/null || break; sleep 0.1; done
+check "cancel stops the waiting run first" "! kill -0 $bg 2>/dev/null"
+check "then runs session renew --remote --cancel" "calls | grep -qx 'cli session renew --remote --cancel --server https://vl.example.com --json'" "$(calls)"
+check "and shows the cancelled outcome" "[ \"\$(result .text)\" = 'Request cancelled' ] && [ \"\$(result .code)\" = 81 ] && [ \"\$(result .run)\" = null ] && [ \"\$(rr_field .lastOutcome)\" = '\"cancelled\"' ]" "$(cat "$R")"
+check "the stopped run says nothing of its own" "[ \"\$(calls | grep -c 'notify-send')\" = 1 ]" "$(calls)"
+wait "$bg" 2>/dev/null
+rr_status false true "$RR_ON"
+: > "$T/calls.log"; "$H" renew-cancel "$SRV"
+check "cancel with nothing waiting: plain words" "[ \"\$(result .text)\" = 'No request was waiting' ]" "$(cat "$R")"
+renewal_dead() { jq --argjson p 999999 '.servers["https://vl.example.com"].run = {kind: "renew", pid: $p, boot: "x"}' "$R" > "$R.new" && mv "$R.new" "$R"; }
+renewal_dead; "$H" renewal-check
+check "renewal-check forgets a run whose process is gone" "[ \"\$(result .text)\" = 'No request was waiting' ] && jq -e '.servers[\"https://vl.example.com\"] | has(\"run\") | not' '$R' >/dev/null" "$(cat "$R")"
+
+section "remote renewal: ask on phone and retryAfter"
+rr_status false false "$(jq -c '.lastOutcome = "refused" | .retryAfter = "2099-01-01T01:00:00Z"' <<<"$RR_ON")"
+: > "$T/calls.log"; "$H" renew-remote "$SRV"
+check "before retryAfter: not asked, the time is shown" "[ \"\$(renews)\" = 0 ] && calls | grep -q 'You can ask again for vl.example.com after '" "$(calls)"
+"$H" sync-menu
+check "the menu's ask on phone shows the time" "menu_has '.[\"varlatch.rrask0\"].description | test(\"after \")'" "$(menu_json | jq -c 'with_entries(select(.key | startswith("varlatch.rr")))')"
+rr_status false false "$(jq -c '.lastOutcome = "denied" | .retryAfter = "2020-01-01T00:00:00Z"' <<<"$RR_ON")"
+: > "$T/calls.log"; FAKE_RENEW=approve "$H" renew-remote "$SRV"
+check "after retryAfter, or after any answer by hand: asks" "[ \"\$(renews)\" = 1 ]" "$(calls)"
+
+section "remote renewal: each outcome in plain words"
+outcome_case() { # <FAKE_RENEW> <code> <words>
+  rr_status false true "$RR_ON"; rm -f "$R"
+  FAKE_RENEW=$1 "$H" renew-remote "$SRV"
+  # shellcheck disable=SC2034 # read by check's eval
+  WANT=$3
+  check "$1: exit $2, \"$3\"" "[ \"\$(result .code)\" = '$2' ] && [ \"\$(result .text)\" = \"\$WANT\" ]" "$(cat "$R")"
+}
+outcome_case approve 0 "Renewed from another device"
+outcome_case deny 77 "Denied on the other device"
+outcome_case expire 80 "The request expired before anyone answered"
+outcome_case cancelled 81 "Request cancelled"
+outcome_case refuse-blocked 79 "Refused: blocked by the server's admin"
+outcome_case lapsed 79 "The approved session expired unused; sign in again"
+outcome_case chain-ended 79 "Remote renewal ended; sign in again"
+outcome_case not-enrolled 79 "Not enrolled for remote renewal"
+outcome_case pending 75 "Still waiting for approval; the request stays open"
+outcome_case unreachable 69 "Server unreachable; the request is kept"
+outcome_case crash 3 "varlatch: the remote renewal journal could not be read (permission denied)"
+rr_status false true "$RR_ON"; rm -f "$R"
+FAKE_RENEW=refuse-cooldown "$H" renew-remote "$SRV"
+check "refused with retryAfter: the rule and the time" \
+  "result .text | grep -qE '^Refused: a request was denied in the last hour; ask again after .+' && [ \"\$(result .retryAfter)\" = 2099-01-01T01:00:00Z ]" "$(cat "$R")"
+rr_status false true "$RR_ON"; rm -f "$R"
+FAKE_AGENT_RUN=1 "$H" renew-remote "$SRV"
+check "inside an agent-safe run (exit 78)" "[ \"\$(result .text)\" = 'Not available inside an agent-safe run' ]" "$(cat "$R")"
+panel_words() {
+  local w
+  for w in 'Denied on the other device' 'The request expired before anyone answered' 'Request cancelled' \
+      'The approved session expired unused; sign in again' 'Remote renewal ended; sign in again' \
+      'Cannot renew remotely any more; sign in again' 'Approved after you signed in again; ending it'; do
+    grep -qF "\"$w\"" "$ROOT/Panel.qml" || { echo "missing: $w"; return 1; }
+  done
+}
+check "the panel words a journal's lastOutcome the same way" "panel_words >/dev/null" "$(panel_words)"
+
+rr_status false true "$(jq -c --argjson p "$PENDING" '.pending = $p' <<<"$RR_ON")"
+rm -f "$S/renewal-cli.json"
+FAKE_NO_CANCEL=1 "$H" version-info >"$T/vi.json"; FAKE_NO_CANCEL=1 "$H" sync-menu
+: > "$T/calls.log"; FAKE_NO_CANCEL=1 "$H" renew-cancel "$SRV"
+check "a CLI whose help has no --cancel: remote renewal, but no cancel" \
+  "jq -e '.remoteRenewal == true and .remoteRenewalCancel == false' '$T/vi.json' >/dev/null && menu_has 'has(\"varlatch.rrwait0\") and (has(\"varlatch.rrcancel0\") | not)' && ! calls | grep -q -- '--cancel'" "$(calls)"
+rm -f "$S/renewal-cli.json"; "$H" version-info >/dev/null
+
+section "remote renewal: on and off"
+rr_status false false null; rm -f "$R"
+: > "$T/calls.log"; FAKE_ENABLE=pending FAKE_CONFIRM=confirmed "$H" renewal-enable "$SRV"
+check "enable: --no-wait --json for the page, then waits for the confirmation" \
+  "calls | grep -qx 'cli session remote-renewal enable --server https://vl.example.com --no-wait --json' && calls | grep -qx 'cli session remote-renewal enable --server https://vl.example.com --json'" "$(calls)"
+check "confirmed: on, in plain words" "[ \"\$(result .text)\" = 'Remote renewal is on' ] && [ \"\$(rr_field .enrolled)\" = true ]" "$(cat "$R")"
+rr_status false false null; rm -f "$R"
+FAKE_ENABLE=pending FAKE_CONFIRM=hang "$H" renewal-enable "$SRV" & bg=$!
+wait_run enable
+check "while it waits: the page to confirm on, shown like a waiting request" \
+  "jq -e '.servers[\"https://vl.example.com\"].run | .kind == \"enable\" and .url == \"https://vl.example.com/me/renewal-enrollments/re_1\"' '$R' >/dev/null" "$(cat "$R")"
+: > "$T/opened.log"; "$H" renewal-open "$SRV"
+check "and opened in the server's profile" "grep -qx 'server https://vl.example.com https://vl.example.com/me/renewal-enrollments/re_1' '$T/opened.log'" "$(cat "$T/opened.log")"
+"$H" renewal-stop "$SRV"
+for _ in $(seq 1 50); do kill -0 "$bg" 2>/dev/null || break; sleep 0.1; done
+check "stop ends the wait and forgets it" "! kill -0 $bg 2>/dev/null && jq -e '.servers[\"https://vl.example.com\"] | has(\"run\") | not' '$R' >/dev/null" "$(cat "$R")"
+wait "$bg" 2>/dev/null
+enable_case() { # <FAKE_ENABLE> <words> [env]
+  rr_status false false null; rm -f "$R"
+  env ${3:-} FAKE_ENABLE=$1 "$H" renewal-enable "$SRV"
+  # shellcheck disable=SC2034 # read by check's eval
+  WANT=$2
+  check "enable refused, $1: \"$2\"" "[ \"\$(result .text)\" = \"\$WANT\" ] && ! calls | grep -q 'enable-waiting'" "$(cat "$R")"
+}
+: > "$T/calls.log"
+enable_case token-entry "Not for a session signed in with a token; sign in at this machine first"
+enable_case oidc-entry "Not for an OIDC session; sign in at this machine first"
+enable_case no-sign-in-method "No sign-in method recorded for this session; sign in at this machine first"
+enable_case blocked "Blocked by the server's admin"
+enable_case too-old "The server is too old for remote renewal"
+enable_case confirmed "Not available inside an agent-safe run" FAKE_AGENT_RUN=1
+rr_status false false "$RR_ON"; rm -f "$R"
+FAKE_CONFIRM=expired FAKE_ENABLE=pending "$H" renewal-enable "$SRV"
+check "the confirmation expired" "[ \"\$(result .text)\" = 'The confirmation expired; turn it on again' ]" "$(cat "$R")"
+: > "$T/calls.log"; "$H" renewal-disable "$SRV"
+check "disable runs session remote-renewal disable, and is off" \
+  "calls | grep -qx 'cli session remote-renewal disable --server https://vl.example.com' && [ \"\$(rr_field .enrolled)\" = false ] && [ \"\$(result .text)\" = 'Remote renewal is off' ]" "$(calls)"
+
+section "remote renewal: chain end pending, clean up now"
+rr_status false false "$(jq -c '.enrolled = false | .chainEndPending = true' <<<"$RR_ON")"
+"$H" sync-menu
+check "the menu offers clean up" "menu_has '.[\"varlatch.rrcleanup0\"].action | endswith(\"renewal-cleanup\")'" "$(menu_json | jq -c 'with_entries(select(.key | startswith("varlatch.rr")))')"
+: > "$T/calls.log"; FAKE_CLEANUP_LEFT=1 "$H" renewal-cleanup
+check "server unreachable: not finished yet, said plainly" "calls | grep -qx 'cli session cleanup --json' && calls | grep -q 'not finished yet: the server cannot be reached'" "$(calls)"
+: > "$T/calls.log"; "$H" renewal-cleanup
+check "clean up now: finished" "calls | grep -q 'Earlier sign-outs are finished.' && [ \"\$(rr_field .chainEndPending)\" = false ]" "$(calls)"
+
+section "remote renewal: the menu"
+rr_status false true "$(jq -c --argjson p "$PENDING" '.pending = $p' <<<"$RR_ON")"
+"$H" sync-menu
+check "waiting: the request page and cancel" \
+  "menu_has '(.[\"varlatch.rrwait0\"] | .label == \"Waiting for approval on another device\" and (.action | test(\"renewal-open\"))) and (.[\"varlatch.rrcancel0\"].action | test(\"renew-cancel\")) and (has(\"varlatch.rrask0\") | not)'" "$(menu_json | jq -c 'with_entries(select(.key | startswith("varlatch.rr")))')"
+rr_status false false "$RR_ON"; "$H" sync-menu
+check "enrolled, nothing to ask: only the switch, on" \
+  "menu_has '(.[\"varlatch.rrswitch0\"] | .label == \"Remote renewal: on\" and (.action | test(\"renewal-disable\"))) and (has(\"varlatch.rrask0\") | not)'" "$(menu_json | jq -c 'with_entries(select(.key | startswith("varlatch.rr")))')"
+rr_status false false null; "$H" sync-menu
+check "not enrolled: the switch, off" "menu_has '.[\"varlatch.rrswitch0\"] | .label == \"Remote renewal: off\" and (.action | test(\"renewal-enable\"))'"
+
+section "remote renewal: nothing secret in files or arguments"
+mkdir -p "$T/tmp"
+rr_status false true "$RR_ON"; rm -f "$R"
+TMPDIR="$T/tmp" FAKE_RENEW=deny "$H" renew-remote "$SRV"
+TMPDIR="$T/tmp" "$H" renewal-enable "$SRV"
+check "no temporary file is left behind" "[ -z \"\$(ls -A '$T/tmp')\" ]" "$(ls -A "$T/tmp")"
+check "the state holds no CLI document, only the words" \
+  "jq -e '[.. | objects | keys[]] | any(. == \"message\" or . == \"requestId\") | not' '$R' >/dev/null" "$(cat "$R")"
+unset FAKE_VERSION
+
+section "remote renewal: the widget's and the panel's decisions (QML, under Node.js)"
+while IFS= read -r line; do
+  case "$line" in
+    "ok    "*) ok "${line#ok    }" ;;
+    "FAIL  "*) not_ok "${line#FAIL  }" ;;
+    *) not_ok "tests/renewal-logic.js: $line" ;;
+  esac
+done < <(node "$ROOT/tests/renewal-logic.js" 2>&1)
 
 echo
 echo "$passed passed, $failed failed"
