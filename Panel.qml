@@ -44,11 +44,84 @@ Panel {
         hostWidget.refreshVersion(3600)
         hostWidget.checkPluginUpdate()
       }
+      if (hostWidget) hostWidget.refreshBrowsers()
     } else {
       connecting = false
       connectError = ""
       expandedServer = ""
+      pickerServer = ""
     }
+  }
+
+  // ---- Which browser profile opens links (Varlatch ADR-0073): each
+  // server's own choice, or the default one. Read from the helper's
+  // browser.json; changed with `varlatch browser set` and `unset` through
+  // the helper. Local names and accounts are shown as plain text only.
+  readonly property bool browserCapable: hostWidget ? hostWidget.browserCapable : false
+  readonly property var browserInfo: hostWidget ? hostWidget.browserInfo : null
+  readonly property var installs: browserInfo && Array.isArray(browserInfo.installations) ? browserInfo.installations : []
+  // The picker showing: a server address, "default", or "" for none.
+  property string pickerServer: ""
+
+  function installName(id) {
+    var names = { chrome: "Chrome", chromium: "Chromium", edge: "Edge", brave: "Brave" }
+    return names[id] || String(id)
+  }
+  // Local name, account when signed in, and directory: Chrome names
+  // profiles after their account, so local names repeat.
+  function profileText(install, directory) {
+    for (var i = 0; i < installs.length; i++) {
+      if (installs[i].install !== install) continue
+      var profiles = installs[i].profiles || []
+      for (var j = 0; j < profiles.length; j++) {
+        var p = profiles[j]
+        if (p.directory !== directory) continue
+        var parts = [String(p.localName || ""), String(p.account || "")].filter(function (x) { return x !== "" })
+        return parts.join(" · ") + " (" + directory + ")"
+      }
+    }
+    return directory + " (not found here)"
+  }
+  function choiceText(c) {
+    if (!c || c.install === "system") return "System default"
+    var t = installName(c.install)
+    if (c.profile) t += " · " + profileText(c.install, c.profile)
+    if (c.app === true) t += " · app window"
+    return t
+  }
+  function defaultChoice() {
+    var d = browserInfo ? browserInfo.default : null
+    return d && d.source === "default" ? d : null
+  }
+  function ownChoice(server) {
+    var m = browserInfo && browserInfo.servers ? browserInfo.servers[server] : null
+    return m && m.source === "server" ? m : null
+  }
+  function selector(server) { return server === "default" ? ["--default"] : ["--server", server] }
+  // The choices offered: "Inherit default" (a server only), "System
+  // default", then each installation's profiles; each with the helper's
+  // arguments and whether it is the current one.
+  function pickerOptions(server) {
+    var isDefault = server === "default"
+    var own = isDefault ? defaultChoice() : ownChoice(server)
+    var out = []
+    if (!isDefault) out.push({ label: "Inherit default (" + choiceText(defaultChoice()) + ")", args: ["inherit"], current: own === null })
+    out.push({ label: "System default", args: ["system"], current: isDefault ? own === null : (own !== null && own.install === "system") })
+    for (var i = 0; i < installs.length; i++) {
+      var inst = installs[i].install
+      var profiles = installs[i].profiles || []
+      if (profiles.length === 0)
+        out.push({ label: installName(inst) + " (last-used profile)", args: [inst],
+          current: own !== null && own.install === inst && !own.profile })
+      for (var j = 0; j < profiles.length; j++)
+        out.push({ label: installName(inst) + " · " + profileText(inst, profiles[j].directory), args: [inst, profiles[j].directory],
+          current: own !== null && own.install === inst && own.profile === profiles[j].directory })
+    }
+    return out
+  }
+  function choose(server, args) {
+    act(["browser-choose"].concat(selector(server), args))
+    pickerServer = ""
   }
 
   function shortHost(url) { return hostWidget ? hostWidget.shortHost(url) : String(url) }
@@ -153,6 +226,7 @@ Panel {
     Text {
       id: chipText
       anchors.centerIn: parent
+      textFormat: Text.PlainText
       text: parent.label
       color: parent.danger ? root.urgent : root.fg
       font.family: root.fontFamily
@@ -164,6 +238,78 @@ Panel {
       hoverEnabled: true
       cursorShape: Qt.PointingHandCursor
       onClicked: parent.clicked()
+    }
+  }
+
+  // The "Open in" choice for a server (or "default"): the current one, the
+  // options with a check on it, and the app window toggle beside a chosen
+  // profile, as Omarchy's own web apps open.
+  component BrowserPicker: Column {
+    id: picker
+    property string server: ""
+    readonly property var own: server === "default" ? root.defaultChoice() : root.ownChoice(server)
+    spacing: Style.space(4)
+
+    Text {
+      width: parent.width
+      wrapMode: Text.WordWrap
+      textFormat: Text.PlainText
+      text: picker.server === "default"
+        ? "Release notes, and servers without a choice of their own, open in:"
+        : "This server's links open in:"
+      color: root.dim
+      font.family: root.fontFamily
+      font.pixelSize: Style.font.caption
+    }
+
+    Repeater {
+      model: root.pickerOptions(picker.server)
+      delegate: Rectangle {
+        id: option
+        required property var modelData
+        width: picker.width
+        height: optionText.implicitHeight + Style.space(8)
+        radius: Style.space(4)
+        color: optionMouse.containsMouse ? Qt.alpha(root.fg, 0.12) : "transparent"
+        Text {
+          id: optionText
+          anchors.left: parent.left
+          anchors.right: parent.right
+          anchors.leftMargin: Style.space(6)
+          anchors.rightMargin: Style.space(6)
+          anchors.verticalCenter: parent.verticalCenter
+          elide: Text.ElideRight
+          textFormat: Text.PlainText
+          text: (option.modelData.current ? "✓  " : "    ") + option.modelData.label
+          color: option.modelData.current ? root.fg : root.dim
+          font.family: root.fontFamily
+          font.pixelSize: Style.font.caption
+        }
+        MouseArea {
+          id: optionMouse
+          anchors.fill: parent
+          hoverEnabled: true
+          cursorShape: Qt.PointingHandCursor
+          onClicked: root.choose(picker.server, option.modelData.args)
+        }
+      }
+    }
+
+    Flow {
+      width: parent.width
+      layoutDirection: Qt.RightToLeft
+      spacing: Style.space(6)
+      Chip {
+        label: "done"
+        onClicked: root.pickerServer = ""
+      }
+      // Beside a chosen browser only: the system's opener has no app windows.
+      Chip {
+        visible: picker.own !== null && picker.own.install !== "system"
+        label: picker.own !== null && picker.own.app === true ? "app window: on" : "app window: off"
+        onClicked: root.act(["browser-app"].concat(root.selector(picker.server),
+          [picker.own !== null && picker.own.app === true ? "off" : "on"]))
+      }
     }
   }
 
@@ -349,36 +495,43 @@ Panel {
             }
           }
 
-          Item {
+          // Right-aligned and wrapping, so children are listed right to
+          // left: cancel ends up last on the line.
+          Flow {
+            id: pendingChips
             width: parent.width
-            height: pendingChips.implicitHeight
-
-            Row {
-              id: pendingChips
-              anchors.right: parent.right
-              spacing: Style.space(6)
-              Chip {
-                label: "copy code"
-                visible: pendingBlock.device
-                onClicked: Quickshell.execDetached(["wl-copy", pendingBlock.p.code])
-              }
-              Chip {
-                label: "open link"
-                visible: !!pendingBlock.p && !!pendingBlock.p.url
-                onClicked: { Quickshell.execDetached(["xdg-open", pendingBlock.p.url]); root.close() }
-              }
-              // The browser here has no passkey, or the wrong one: approve
-              // from a phone or another computer instead.
-              Chip {
-                label: "other device"
-                visible: !pendingBlock.device && !!root.hostWidget && root.hostWidget.deviceSignIn
-                onClicked: root.act(["login-device", pendingBlock.p.server])
-              }
-              Chip {
-                label: "cancel"
-                danger: true
-                onClicked: root.act(["login-cancel"])
-              }
+            layoutDirection: Qt.RightToLeft
+            spacing: Style.space(6)
+            Chip {
+              label: "cancel"
+              danger: true
+              onClicked: root.act(["login-cancel"])
+            }
+            // The browser here has no passkey, or the wrong one: approve
+            // from a phone or another computer instead.
+            Chip {
+              label: "other device"
+              visible: !pendingBlock.device && !!root.hostWidget && root.hostWidget.deviceSignIn
+              onClicked: root.act(["login-device", pendingBlock.p.server])
+            }
+            // The chosen profile lacks the passkey: this once, the
+            // system's default browser (`browser open --system`).
+            Chip {
+              label: "open in default browser"
+              visible: !pendingBlock.device && root.browserCapable && !!pendingBlock.p && !!pendingBlock.p.url
+              onClicked: { root.act(["login-open", "--system"]); root.close() }
+            }
+            // In the browser chosen for the server. The helper hands the
+            // link to the CLI on its standard input, never as an argument.
+            Chip {
+              label: "open link"
+              visible: !!pendingBlock.p && !!pendingBlock.p.url
+              onClicked: { root.act(["login-open"]); root.close() }
+            }
+            Chip {
+              label: "copy code"
+              visible: pendingBlock.device
+              onClicked: Quickshell.execDetached(["wl-copy", pendingBlock.p.code])
             }
           }
         }
@@ -517,6 +670,18 @@ Panel {
                 visible: root.servers.length > 1
                 onClicked: { root.act(["web", sessionRow.modelData.server]); root.close() }
               }
+              // Which browser profile opens this server's links.
+              Chip {
+                label: "open in"
+                visible: root.browserCapable
+                onClicked: root.pickerServer = root.pickerServer === sessionRow.modelData.server ? "" : sessionRow.modelData.server
+              }
+            }
+
+            BrowserPicker {
+              visible: sessionRow.expanded && root.browserCapable && root.pickerServer === sessionRow.modelData.server
+              width: parent.width
+              server: sessionRow.modelData.server
             }
           }
         }
@@ -532,6 +697,39 @@ Panel {
             label: "add server"
             onClicked: root.startConnect()
           }
+        }
+
+        // ---- The default browser choice: release notes, and the servers
+        // without a choice of their own.
+        Item {
+          visible: root.browserCapable && root.pendingLogin === null && !root.connectShown
+          width: parent.width
+          height: Math.max(defaultText.implicitHeight, defaultChip.implicitHeight)
+          Text {
+            id: defaultText
+            anchors.left: parent.left
+            anchors.right: defaultChip.left
+            anchors.rightMargin: Style.space(8)
+            anchors.verticalCenter: parent.verticalCenter
+            elide: Text.ElideRight
+            textFormat: Text.PlainText
+            text: "Default browser: " + root.choiceText(root.defaultChoice())
+            color: root.dim
+            font.family: root.fontFamily
+            font.pixelSize: Style.font.caption
+          }
+          Chip {
+            id: defaultChip
+            anchors.right: parent.right
+            anchors.verticalCenter: parent.verticalCenter
+            label: "change"
+            onClicked: root.pickerServer = root.pickerServer === "default" ? "" : "default"
+          }
+        }
+        BrowserPicker {
+          visible: root.browserCapable && root.pickerServer === "default" && root.pendingLogin === null && !root.connectShown
+          width: parent.width
+          server: "default"
         }
 
         // ---- No sessions: install or update the CLI, or log in again.
@@ -741,7 +939,9 @@ Panel {
             Chip {
               label: "notes"
               visible: !!footer.host && footer.host.updateAvailable
-              onClicked: { Quickshell.execDetached(["xdg-open", footer.host.releaseUrl]); root.close() }
+              // In the default choice (`browser open --default`) when the CLI
+              // has it.
+              onClicked: { root.act(["open-notes", footer.host.latestVersion]); root.close() }
             }
             Chip {
               label: "update"

@@ -7,14 +7,38 @@ set -euo pipefail
 
 SHELL_JSON="$HOME/.config/omarchy/shell.json"
 
-# Honor a varlatchCommand override configured on the bar widget.
-varlatch_cmd() {
-  local override=""
+# The CLI to run, as an argument vector, from the widget's varlatchCommand
+# setting: a JSON array is the program and its arguments. A string that
+# names an existing executable as a whole (`/opt/my tools/varlatch`) is that
+# program; any other string is split on whitespace, with no shell meaning:
+# quotes, `$`, `;`, `~` and the like are plain characters. Nothing the plugin
+# runs goes through a shell. Default: `varlatch` on PATH.
+load_cli() {
+  local parts=() s
+  CLI=()
   if [ -f "$SHELL_JSON" ]; then
-    override=$(jq -r '[.bar.layout[]?[]? | select(.id == "varlatch") | .varlatchCommand] | map(select(. != null)) | first // empty' "$SHELL_JSON" 2>/dev/null || true)
+    mapfile -d '' -t parts < <(jq -j '[.bar.layout[]?[]? | select(.id == "varlatch") | .varlatchCommand]
+      | map(select(. != null)) | first // empty
+      | if type == "array" then
+          (if length > 0 and all(.[]; type == "string") and .[0] != "" then "A", .[] else empty end)
+        elif type == "string" then "S", . else empty end
+      | ., "\u0000"' "$SHELL_JSON" 2>/dev/null || true)
   fi
-  echo "${override:-varlatch}"
+  case "${parts[0]:-}" in
+    A) CLI=("${parts[@]:1}") ;;
+    S)
+      s=${parts[1]:-}
+      if [ -x "$s" ] && [ ! -d "$s" ]; then
+        CLI=("$s")
+      else
+        read -rd '' -a CLI <<<"$s" || true
+      fi ;;
+  esac
+  [ "${#CLI[@]}" -gt 0 ] || CLI=(varlatch)
 }
+
+# A JSON array of the arguments, for python and the caches.
+json_args() { python3 -c 'import json, sys; print(json.dumps(sys.argv[1:]))' "$@"; }
 
 # A widget setting from shell.json, or the given default.
 widget_setting() {
@@ -25,7 +49,7 @@ widget_setting() {
   echo "${value:-$2}"
 }
 
-CMD=$(varlatch_cmd)
+load_cli
 STATE_DIR="$HOME/.local/state/varlatch-omarchy"
 STATE_FILE="$STATE_DIR/servers.json"
 LOGIN_FILE="$STATE_DIR/login.json"
@@ -80,7 +104,7 @@ remember_server() {
   jq -cn --arg s "$1" --argjson known "$known" '[$s] + ($known - [$s])' | write_state "$STATE_FILE"
 }
 
-status_json() { eval "$CMD status --json" 2>/dev/null; }
+status_json() { "${CLI[@]}" status --json 2>/dev/null; }
 
 # Localhost dev servers are hidden unless the widget's showLocalhost
 # setting turns them on; either way a real deployment is preferred.
@@ -110,13 +134,7 @@ notify() { notify-send -a Varlatch "Varlatch" "$1"; }
 
 # "0.10.1" from `varlatch 0.10.1 (migration 20)`, "0.50.0" from
 # `varlatch 0.50.0`; empty when the CLI is missing or predates --version.
-run_cli() {
-  if [ -x "$CMD" ] && [ ! -d "$CMD" ]; then
-    "$CMD" "$@"
-  else
-    eval "$CMD $(printf '%q ' "$@")"
-  fi
-}
+run_cli() { "${CLI[@]}" "$@"; }
 cli_version() { run_cli --version 2>/dev/null | parse_version || true; }
 parse_version() {
   local raw
@@ -187,12 +205,12 @@ is_homebrew() {
 #   missing          not on PATH
 cli_install() {
   local path real version
-  # Existing literal path first, so paths containing spaces are supported.
-  if [ -x "$CMD" ] && [ ! -d "$CMD" ]; then
-    path=$CMD
+  # A command with arguments is the person's own.
+  [ "${#CLI[@]}" -eq 1 ] || { echo custom; return; }
+  if [ -x "${CLI[0]}" ] && [ ! -d "${CLI[0]}" ]; then
+    path=${CLI[0]}
   else
-    case "$CMD" in *[[:space:]]*) echo custom; return ;; esac
-    path=$(command -v "$CMD" 2>/dev/null) || { echo missing; return; }
+    path=$(command -v "${CLI[0]}" 2>/dev/null) || { echo missing; return; }
   fi
   if is_homebrew "$path"; then echo "homebrew $path"; return; fi
   real=$(readlink -f "$path")
@@ -228,13 +246,14 @@ release_url() { echo "https://github.com/$RELEASE_REPO/releases/tag/v$1"; }
 
 refresh_version() { omarchy-shell varlatch refreshVersion >/dev/null 2>&1 || true; }
 
-# " --ttl <seconds>" from the widget's sessionHours setting; nothing for 0
+# TTL=(--ttl <seconds>) from the widget's sessionHours setting; empty for 0
 # or unset, which leaves the length to the server (12 hours by default).
-ttl_flag() {
+ttl_args() {
   local hours
+  TTL=()
   hours=$(widget_setting sessionHours 0)
   if [[ "$hours" =~ ^[0-9]+$ ]] && [ "$hours" -ge 1 ] && [ "$hours" -le 24 ]; then
-    echo " --ttl $((hours * 3600))"
+    TTL=(--ttl "$((hours * 3600))")
   fi
   return 0
 }
@@ -494,6 +513,127 @@ put_cli() {
   )
 }
 
+# ---- Opening links in a chosen browser profile (Varlatch ADR-0073). The
+# choice lives in the CLI (`varlatch browser`); the plugin shows it, changes
+# it with `browser set` and `unset`, and opens links with `browser open`.
+# A CLI without the command (an older release, or none yet) gets links
+# opened as before, with xdg-open.
+BROWSER_FILE="$STATE_DIR/browser.json"
+
+# The CLI version and command the cached answer is for.
+browser_key() { printf '%s|%s' "$1" "$(json_args "${CLI[@]}")"; }
+
+# True when this CLI has `browser open --url-stdin`. Its help says so, also
+# where the command itself is refused. Asked once per CLI version and
+# command: the answer is cached in $BROWSER_FILE. $1: the CLI version, when
+# already known.
+browser_capable() {
+  local version=${1:-} key cached help capable=false
+  [ -n "$version" ] || version=$(cli_version)
+  [ -n "$version" ] || return 1
+  key=$(browser_key "$version")
+  cached=$(jq -r --arg k "$key" 'select(.key == $k) | .capable | tostring' "$BROWSER_FILE" 2>/dev/null || true)
+  case "$cached" in
+    true) return 0 ;;
+    false) return 1 ;;
+  esac
+  help=$(run_cli help browser 2>/dev/null || true)
+  [[ "$help" == *"varlatch browser open"*"--url-stdin"* ]] && capable=true
+  mkdir -p "$STATE_DIR"
+  jq -n --arg k "$key" --arg v "$version" --argjson c "$capable" \
+    '{key: $k, version: $v, capable: $c, installations: [], default: null, servers: {}}' | write_state "$BROWSER_FILE"
+  [ "$capable" = true ] && browser_refresh
+  [ "$capable" = true ]
+}
+
+# The servers the panel and the menu list, as status shows them.
+listed_servers() {
+  if show_localhost; then
+    status_json | jq -r '.servers[]?.server // empty'
+  else
+    status_json | jq -r '.servers[]?.server // empty | select(test("^[a-z]+://(localhost|127\\.)") | not)'
+  fi
+}
+
+# Re-read the installations, their profiles and the choices into
+# $BROWSER_FILE, for the panel and the menu. Only the fields they show are
+# kept, and only directories and installation IDs of the forms the CLI
+# allows. A local name or an account is identifying data: it stays in this
+# private file and the panel, never in a log or a notification.
+browser_refresh() {
+  local key version list def servers=() s shown="{}" new old
+  key=$(jq -r '.key // empty' "$BROWSER_FILE" 2>/dev/null || true)
+  version=$(jq -r '.version // empty' "$BROWSER_FILE" 2>/dev/null || true)
+  [ -n "$key" ] || return 1
+  list=$(run_cli browser list --json 2>/dev/null || true)
+  def=$(run_cli browser show --default --json 2>/dev/null || true)
+  mapfile -t servers < <(listed_servers)
+  for s in "${servers[@]}"; do
+    shown=$(jq -c --arg s "$s" --argjson v "$(run_cli browser show --server "$s" --json 2>/dev/null | jq -c 'select(type == "object")' 2>/dev/null || echo null)" \
+      '.[$s] = $v' <<<"$shown")
+  done
+  new=$(jq -cn --arg k "$key" --arg v "$version" --argjson list "$(jq -c 'select(type == "object")' <<<"$list" 2>/dev/null || echo '{}')" \
+      --argjson def "$(jq -c 'select(type == "object")' <<<"$def" 2>/dev/null || echo null)" --argjson servers "$shown" '
+    def choice: if type == "object" and (.source | type) == "string" and (.install | type) == "string"
+      then {source, install} + (if (.profile | type) == "string" then {profile} else {} end) + {app: (.app == true)}
+      else null end;
+    {key: $k, version: $v, capable: true,
+     installations: [($list.installations // [])[]? | select((.install | type) == "string" and (.install | test("^[a-z]{1,32}$")))
+       | {install, profiles: [(.profiles // [])[]? | select((.directory | type) == "string" and (.directory | test("^(Default|Profile [1-9][0-9]{0,3})$")))
+           | {directory, localName: (.localName // "" | tostring), account: (.account // "" | tostring)}]}],
+     default: ($def | choice),
+     servers: ($servers | map_values(choice))}')
+  old=$(jq -c . "$BROWSER_FILE" 2>/dev/null || true)
+  [ "$new" = "$old" ] && return 0
+  printf '%s\n' "$new" | write_state "$BROWSER_FILE"
+}
+
+# Why the chosen browser was not used, from `browser open`'s reason.
+fallback_reason() {
+  case "$1" in
+    install-unknown) echo "the chosen browser is not one Varlatch knows" ;;
+    install-missing) echo "the chosen browser is not installed here (natively)" ;;
+    install-managed) echo "the chosen browser's data directory is set by a managed policy" ;;
+    policy-unreadable) echo "the chosen browser's managed policy could not be read" ;;
+    profile-missing) echo "the chosen profile is not there any more" ;;
+    launch-failed) echo "the chosen browser did not start" ;;
+    *) echo "the chosen browser could not be used" ;;
+  esac
+}
+
+# Open the link on stdin: `open_link server <server>` in that server's
+# choice, `open_link default` in the default choice (release notes),
+# `open_link system` in the default browser. The link goes to the CLI on its
+# standard input and stays out of every argument list and file of the
+# plugin's own: a sign-in link holds its callback's nonce. A CLI without
+# `browser` gets xdg-open, as before.
+open_link() {
+  local mode=$1 server=${2:-} url="" sel out opened reason
+  IFS= read -r url || true
+  [ -n "$url" ] || return 1
+  if browser_capable; then
+    case "$mode" in
+      server) sel=(--server "$server") ;;
+      system) sel=(--system) ;;
+      *) sel=(--default) ;;
+    esac
+    out=$(printf '%s\n' "$url" | run_cli browser open "${sel[@]}" --url-stdin --json 2>/dev/null || true)
+    opened=$(jq -r 'select(type == "object") | .opened // empty' <<<"$out" 2>/dev/null || true)
+    case "$opened" in
+      chosen | system) return 0 ;;
+      fallback)
+        reason=$(jq -r '.reason // empty' <<<"$out" 2>/dev/null || true)
+        notify "Opened in the default browser instead: $(fallback_reason "$reason"). Choose again in the panel, under ⋯, open in."
+        return 0 ;;
+      none)
+        notify-send -a Varlatch -u critical "Varlatch" "The link could not be opened: the default browser did not start."
+        return 1 ;;
+    esac
+    # No answer (a link the CLI does not open, say): the opener as before.
+  fi
+  xdg-open "$url" >/dev/null 2>&1 &
+}
+
 case "${1:-}" in
   has-credentials)
     if show_localhost; then
@@ -504,7 +644,7 @@ case "${1:-}" in
     ;;
 
   status-notify)
-    out=$(eval "$CMD status" 2>&1) || { notify "status failed: $out"; exit 1; }
+    out=$("${CLI[@]}" status 2>&1) || { notify "status failed: $out"; exit 1; }
     notify "$out"
     ;;
 
@@ -517,7 +657,7 @@ case "${1:-}" in
     # signal kills it, so those become exits.
     trap 'rm -f "$err"' EXIT
     trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
-    if ! out=$(eval "$CMD status --probe --json" 2>"$err"); then
+    if ! out=$("${CLI[@]}" status --probe --json 2>"$err"); then
       msg=$(cat "$err")
       notify "verify failed: ${msg:-$out}"; exit 1
     fi
@@ -535,54 +675,85 @@ case "${1:-}" in
       exit 0
     fi
     # Browser-handoff flow, no terminal: the CLI opens the browser itself
-    # and never reads stdin. The pending sign-in (server, fallback URL, pid)
-    # goes to $LOGIN_FILE, which the panel watches to offer "open link" /
-    # "cancel"; the outcome arrives as a notification.
+    # and never reads stdin. The pending sign-in (server, sign-in link, pid)
+    # goes to $LOGIN_FILE, private to you, which the panel watches to offer
+    # "open link" / "cancel"; the outcome arrives as a notification.
     mkdir -p "$STATE_DIR"
     if login_running; then
       # One sign-in at a time: a second click re-opens the pending link.
-      url=$(jq -r '.url // empty' "$LOGIN_FILE")
-      [ -n "$url" ] && xdg-open "$url" >/dev/null 2>&1 &
-      exit 0
+      exec "$0" login-open
     fi
-    log=$(mktemp)
-    trap 'rm -f "$log"; login_idle; refresh_widget' EXIT
-    # Own session, so cancel can signal the whole process group.
-    setsid bash -c "exec $CMD login --server '$server'$(ttl_flag)" >"$log" 2>&1 </dev/null &
-    cli=$!
+    trap 'login_idle; refresh_widget' EXIT
+    ttl_args
+    # The sign-in link holds the callback's nonce, so the CLI's transcript
+    # stays in memory: it comes through a pipe, never a file, and the link
+    # reaches jq on its standard input, never as an argument. Own session,
+    # so cancel can signal the whole process group.
+    coproc SIGNIN { exec setsid "${CLI[@]}" login --server "$server" "${TTL[@]}" 2>&1 </dev/null; }
+    cli=$SIGNIN_PID
+    exec 3<&"${SIGNIN[0]}"
     write_login() {
-      jq -n --arg s "$server" --arg u "$1" --argjson p "$cli" --arg b "$(boot_id)" \
-        '{state: "pending", server: $s, url: $u, pid: $p, boot: $b}' | write_state "$LOGIN_FILE"
+      printf '%s' "$1" | jq -Rs --arg s "$server" --argjson p "$cli" --arg b "$(boot_id)" \
+        '{state: "pending", server: $s, url: ., pid: $p, boot: $b}' | write_state "$LOGIN_FILE"
     }
     write_login ""
-    url=""
-    while kill -0 "$cli" 2>/dev/null; do
-      if [ -z "$url" ]; then
-        url=$(grep -m1 -oE 'https?://[^ ]+/enroll\?[^ ]+' "$log" || true)
-        [ -n "$url" ] && write_login "$url"
+    url=""; lines=(); part=""
+    while :; do
+      line=""
+      if IFS= read -r -t 0.3 line <&3; then
+        line=$part$line; part=""
+      elif [ $? -gt 128 ]; then
+        # Nothing more yet. Once the CLI is gone, stop: a browser it started
+        # can keep the pipe open.
+        part+=$line
+        kill -0 "$cli" 2>/dev/null && continue
+        [ -n "$part" ] || break
+        line=$part; part=""
+      else
+        line=$part$line; part=""
+        [ -n "$line" ] || break
       fi
-      sleep 0.3
+      lines+=("$line")
+      if [ -z "$url" ] && [[ "$line" =~ (https?://[^\ ]+/enroll\?[^\ ]+) ]]; then
+        url=${BASH_REMATCH[1]}
+        write_login "$url"
+      fi
     done
-    rc=0; wait "$cli" || rc=$?
+    exec 3<&-
+    rc=0; wait "$cli" 2>/dev/null || rc=$?
     host=$(host_of "$server")
+    # What the CLI said, without the sign-in link.
+    said() { local l; for l in "${lines[@]}"; do [[ "$l" == *"/enroll?"* ]] || printf '%s\n' "$l"; done; }
     if [ "$rc" -eq 0 ]; then
       # Surface a failed revoke of the replaced credential, if any.
-      warn=$(grep '^varlatch:' "$log" || true)
+      warn=$(said | grep '^varlatch:' || true)
       notify "Logged in to $host.${warn:+ $warn}"
     elif [ "$rc" -eq 143 ]; then
       # Quiet when a device sign-in took over.
       jq -e '.replaced == true' "$LOGIN_FILE" >/dev/null 2>&1 || notify "Sign-in to $host cancelled."
     else
-      msg="Sign-in to $host failed: $(grep -v '^ ' "$log" | tail -n 2 | tr '\n' ' ')"
+      msg="Sign-in to $host failed: $(said | grep -v '^ ' | tail -n 2 | tr '\n' ' ')"
       if device_capable; then
         # The notification waits for an answer, so end this sign-in first.
-        rm -f "$log"; trap - EXIT; login_idle; refresh_widget
+        trap - EXIT; login_idle; refresh_widget
         choice=$(notify-send -a Varlatch -u critical -A "device=Use another device" --wait "Varlatch" "$msg" || true)
         [ "$choice" = "device" ] && exec "$0" login-device "$server"
       else
         notify-send -a Varlatch -u critical "Varlatch" "$msg"
       fi
     fi
+    ;;
+
+  login-open)
+    # The pending sign-in's link again ("open link", or a second click on
+    # log in), in the browser chosen for its server; `--system` opens it in
+    # the default browser instead, once ("open in default browser"). The
+    # link goes from the private pending state to the CLI's standard input.
+    login_running || exit 0
+    server=$(jq -r '.server // empty' "$LOGIN_FILE")
+    mode=server
+    [ "${2:-}" = --system ] && mode=system
+    jq -r '.url // empty' "$LOGIN_FILE" | open_link "$mode" "$server"
     ;;
 
   login-device)
@@ -611,7 +782,8 @@ case "${1:-}" in
     fi
     out=$(mktemp); err=$(mktemp); qr=""
     trap 'rm -f "$out" "$err" "$qr"; login_idle; refresh_widget' EXIT
-    if ! eval "$CMD login --server '$server' --start --json$(ttl_flag)" >"$out" 2>"$err"; then
+    ttl_args
+    if ! "${CLI[@]}" login --server "$server" --start --json "${TTL[@]}" >"$out" 2>"$err"; then
       notify-send -a Varlatch -u critical "Varlatch" \
         "Sign-in to $host failed: $(grep -v '^ ' "$err" | tail -n 2 | tr '\n' ' ')"
       exit 1
@@ -661,7 +833,7 @@ case "${1:-}" in
     # with 75 while the code is still waiting, so ask again.
     set +e
     while :; do
-      eval "$CMD login --server '${2:?server}' --wait --timeout 600 --json"
+      "${CLI[@]}" login --server "${2:?server}" --wait --timeout 600 --json
       rc=$?
       [ "$rc" -eq 75 ] || exit "$rc"
     done
@@ -703,18 +875,85 @@ case "${1:-}" in
     ;;
 
   logout)
-    server_flag=""
-    [ -n "${2:-}" ] && server_flag=" --server $2"
-    out=$(eval "$CMD logout$server_flag" 2>&1) || { notify "$out"; refresh_widget; exit 1; }
+    args=(logout)
+    [ -n "${2:-}" ] && args+=(--server "$2")
+    out=$("${CLI[@]}" "${args[@]}" 2>&1) || { notify "$out"; refresh_widget; exit 1; }
     notify "$out"
     refresh_widget
     ;;
 
   web)
-    # A given server's dashboard, else the first stored one.
+    # A given server's dashboard, else the first stored one, in the browser
+    # chosen for that server.
     server="${2:-$(first_server)}"
     [ -n "$server" ] || { notify "No stored server."; exit 1; }
-    xdg-open "$server" >/dev/null 2>&1 &
+    printf '%s\n' "$server" | open_link server "$server"
+    ;;
+
+  open-notes)
+    # A release's notes, in the default choice (`browser open --default`).
+    version=$(clean_version "${2:-}") || exit 1
+    release_url "$version" | open_link default
+    ;;
+
+  browser-info)
+    # Re-read the browser choices into $BROWSER_FILE (the panel runs this
+    # when it opens); the menu follows when they changed.
+    browser_capable || exit 0
+    before=$(jq -c . "$BROWSER_FILE" 2>/dev/null || true)
+    browser_refresh || true
+    [ "$(jq -c . "$BROWSER_FILE" 2>/dev/null || true)" = "$before" ] || "$0" sync-menu
+    ;;
+
+  browser-choose | browser-app)
+    # browser-choose (--server <url> | --default) (inherit | system | <install> [<directory>])
+    # browser-app (--server <url> | --default) (on | off)
+    # A server's own choice or the default one, stored by the CLI. Choosing
+    # a profile keeps the app window setting; browser-app sets it again with
+    # the same browser and profile.
+    action=$1; shift
+    case "${1:-}" in
+      --server) [ -n "${2:-}" ] || exit 64; sel=(--server "$2"); target=$2; shift 2 ;;
+      --default) sel=(--default); target=""; shift ;;
+      *) exit 64 ;;
+    esac
+    browser_capable || { notify "Choosing a browser needs a newer Varlatch CLI."; exit 1; }
+    if [ -n "$target" ]; then
+      current=$(jq -c --arg s "$target" '.servers[$s] // null' "$BROWSER_FILE" 2>/dev/null || echo null)
+      own=$(jq -r 'if .source == "server" then .install else "" end' <<<"$current" 2>/dev/null || true)
+    else
+      current=$(jq -c '.default // null' "$BROWSER_FILE" 2>/dev/null || echo null)
+      own=$(jq -r 'if .source == "default" then .install else "" end' <<<"$current" 2>/dev/null || true)
+    fi
+    app=$(jq -r '.app == true' <<<"$current" 2>/dev/null || echo false)
+    if [ "$action" = browser-app ]; then
+      case "${1:-}" in on) app=true ;; off) app=false ;; *) exit 64 ;; esac
+      [ -n "$own" ] && [ "$own" != system ] || exit 0
+      install=$own
+      profile=$(jq -r '.profile // empty' <<<"$current")
+    else
+      install=${1:-}; profile=${2:-}
+      [ -n "$own" ] && [ "$own" != system ] || app=false
+    fi
+    case "$install" in
+      inherit)
+        [ -n "$target" ] || exit 64
+        args=(unset "${sel[@]}") ;;
+      system)
+        # No default choice is the default browser.
+        if [ -n "$target" ]; then args=(set "${sel[@]}" system); else args=(unset --default); fi ;;
+      *)
+        [[ "$install" =~ ^[a-z]{1,32}$ ]] || exit 64
+        [ -z "$profile" ] || [[ "$profile" =~ ^(Default|Profile\ [1-9][0-9]{0,3})$ ]] || exit 64
+        args=(set "${sel[@]}" "$install")
+        [ -n "$profile" ] && args+=(--profile "$profile")
+        [ "$app" = true ] && args+=(--app) ;;
+    esac
+    if ! out=$(run_cli browser "${args[@]}" 2>&1 >/dev/null); then
+      notify-send -a Varlatch -u critical "Varlatch" "Could not change the browser: ${out:-the CLI refused}"
+    fi
+    browser_refresh || true
+    "$0" sync-menu
     ;;
 
   refresh)
@@ -783,6 +1022,9 @@ case "${1:-}" in
     esac
     current=$(cli_version)
     read -r install install_path <<<"$(cli_install)" || true
+    # Whether this CLI has `browser` (asked once per CLI version).
+    browser=false
+    [ -n "$current" ] && browser_capable "$current" && browser=true
     check=$(widget_setting checkUpdates off)
     latest=""; checked=0; attempted=0; notified=""
     if [ -f "$UPDATE_FILE" ]; then
@@ -818,9 +1060,10 @@ case "${1:-}" in
       --arg latest "$latest" --argjson available "$available" \
       --arg url "$([ -n "$latest" ] && release_url "$latest")" \
       --argjson checked "$checked" --argjson attempted "$attempted" --arg notified "$notified" \
+      --argjson browser "$browser" \
       '{current: $current, install: $install, path: $path, checkUpdates: $check,
         latest: $latest, updateAvailable: $available, releaseUrl: $url,
-        checkedAt: $checked, attemptedAt: $attempted, notified: $notified}' | tee "$UPDATE_FILE"
+        checkedAt: $checked, attemptedAt: $attempted, notified: $notified, browser: $browser}' | tee "$UPDATE_FILE"
     ;;
 
   notify-update)
@@ -835,7 +1078,7 @@ case "${1:-}" in
     fi
     case "$choice" in
       update) exec omarchy-launch-floating-terminal-with-presentation "$(shell_quote "$0") upgrade-cli $(shell_quote "$latest")" ;;
-      notes) xdg-open "$(release_url "$latest")" >/dev/null 2>&1 & ;;
+      notes) exec "$0" open-notes "$latest" ;;
     esac
     ;;
 
@@ -857,7 +1100,7 @@ case "${1:-}" in
       homebrew) die "$path is installed with Homebrew. Update it with: brew upgrade varlatch" ;;
       checkout) die "$path is built from a source checkout. Update it there: git pull, then pnpm install && pnpm build." ;;
       missing) exec "$0" install-cli ;;
-      *) die "varlatchCommand is \"$CMD\", which the plugin does not manage. Update it by hand." ;;
+      *) die "varlatchCommand is \"${CLI[*]}\", which the plugin does not manage. Update it by hand." ;;
     esac
 
     # self_update <resolved target> [node path for legacy CLI]
@@ -961,7 +1204,7 @@ case "${1:-}" in
     case "$install" in
       missing) ;;
       release | homebrew) exec "$0" upgrade-cli ;;
-      *) echo "varlatch is already installed ($(eval "$CMD --version" 2>/dev/null | head -n1))."; exit 0 ;;
+      *) echo "varlatch is already installed ($("${CLI[@]}" --version 2>/dev/null | head -n1))."; exit 0 ;;
     esac
 
     echo "Install the Varlatch CLI"
@@ -1047,7 +1290,7 @@ case "${1:-}" in
     mkdir -p "$STATE_DIR"
     exec 9>"$STATE_DIR/sync-menu.lock"
     flock -w 30 9 || exit 0
-    VARLATCH_RESTART_VERSION="$restart_version" VARLATCH_MENU_CMD="$CMD" VARLATCH_SHOW_LOCALHOST="$(show_localhost && echo on || echo off)" python3 - <<'PY'
+    VARLATCH_RESTART_VERSION="$restart_version" VARLATCH_MENU_CMD="$(json_args "${CLI[@]}")" VARLATCH_SHOW_LOCALHOST="$(show_localhost && echo on || echo off)" python3 - <<'PY'
 import json, os, re, shlex, subprocess, sys, tempfile
 from datetime import datetime, timezone
 
@@ -1078,11 +1321,17 @@ def write_atomic(path, text):
 home = os.path.expanduser("~")
 menu_path = os.path.join(home, ".config/omarchy/extensions/omarchy-menu.jsonc")
 bin_path = os.path.join(home, ".config/omarchy/plugins/varlatch/bin/varlatch-menu")
-cmd = os.environ["VARLATCH_MENU_CMD"]
+
+def helper(*args):
+    # The menu runs an action as shell text: every argument quoted, so a
+    # server address or a profile directory is never shell syntax.
+    return " ".join(shlex.quote(a) for a in (bin_path,) + args)
+cmd = json.loads(os.environ["VARLATCH_MENU_CMD"])
 
 cli_missing = False
 try:
-    out = subprocess.run(["bash", "-lc", f"{cmd} status --json"],
+    # A login shell for your PATH; the command is its arguments, never shell text.
+    out = subprocess.run(["bash", "-lc", 'exec "$@"', "varlatch", *cmd, "status", "--json"],
                          capture_output=True, text=True, timeout=15)
     # 127: the shell found no such command.
     cli_missing = out.returncode == 127
@@ -1171,12 +1420,12 @@ for i, s in enumerate(servers):
         "label": host(s["server"]),
         "description": "Logged in, " + left(s, now) if s.get("expired") is not True
             else "Session expired, log in again",
-        "action": f"{bin_path} status-notify",
+        "action": helper("status-notify"),
     }))
 if cli_missing:
     entries.append(("varlatch.install", {"icon": "\uf019", "label": "Install the CLI",
         "description": "Download the release CLI, checked against its checksums",
-        "action": f"omarchy-launch-floating-terminal-with-presentation {bin_path} install-cli"}))
+        "action": "omarchy-launch-floating-terminal-with-presentation " + shlex.quote(helper("install-cli"))}))
 elif not servers or expired:
     label = "Log in" if not live else "Log in again"
     target = (expired[0]["server"] if expired
@@ -1185,11 +1434,11 @@ elif not servers or expired:
               else os.environ.get("VARLATCH_SERVER", ""))
     if target:
         entries.append(("varlatch.login", {"icon": "", "label": label,
-            "description": "Browser passkey sign-in", "action": f"{bin_path} login {target}"}))
+            "description": "Browser passkey sign-in", "action": helper("login", target)}))
         if device:
             entries.append(("varlatch.device", {"icon": "\uf10b", "label": label + " from another device",
                 "description": "Approve with your passkey on any device, such as a phone",
-                "action": f"{bin_path} login-device {target}"}))
+                "action": helper("login-device", target)}))
     else:
         # No server yet: the panel asks for its address.
         entries.append(("varlatch.connect", {"icon": "\uf0c1", "label": "Connect to a server",
@@ -1201,43 +1450,137 @@ for i, s in enumerate(live):
     entries.append((f"varlatch.renew{i}", {"icon": "\uf021",
         "label": "Renew session" if len(live) == 1 else f"Renew {host(s['server'])}",
         "description": f"{host(s['server'])}, {left(s, now)} · browser passkey sign-in",
-        "action": f"{bin_path} login {s['server']}"}))
+        "action": helper("login", s["server"])}))
 if servers:
     if len(servers) == 1:
         # Always name the server: the store may hold hidden (localhost)
         # entries the CLI would otherwise ask to disambiguate.
         entries.append(("varlatch.logout", {"icon": "", "label": "Log out",
             "description": "Revoke server-side and remove locally",
-            "action": f"{bin_path} logout {servers[0]['server']}"}))
+            "action": helper("logout", servers[0]["server"])}))
     else:
         for i, s in enumerate(servers):
             entries.append((f"varlatch.logout{i}", {"icon": "",
                 "label": f"Log out {host(s['server'])}",
-                "action": f"{bin_path} logout {s['server']}"}))
+                "action": helper("logout", s["server"])}))
     entries.append(("varlatch.verify", {"icon": "", "label": "Verify credentials",
         "description": "Probe each stored credential against its server",
-        "action": f"{bin_path} verify"}))
+        "action": helper("verify")}))
     # One dashboard row per server: the dashboard is the server itself.
     if len(servers) == 1:
         entries.append(("varlatch.web", {"icon": "", "label": "Open dashboard",
-            "action": f"{bin_path} web {servers[0]['server']}"}))
+            "action": helper("web", servers[0]["server"])}))
     else:
         for i, s in enumerate(servers):
             entries.append((f"varlatch.web{i}", {"icon": "", "label": f"Open {host(s['server'])}",
-                "description": "Dashboard", "action": f"{bin_path} web {s['server']}"}))
+                "description": "Dashboard", "action": helper("web", s["server"])}))
+# "Open in": which browser profile opens each server's links, and the
+# default for the rest (Varlatch ADR-0073), from the helper's browser.json.
+# Only with a CLI that has `browser`, for the version installed now.
+try:
+    browsers = json.load(open(os.path.join(home, ".local/state/varlatch-omarchy/browser.json"), encoding="utf-8"))
+except Exception:
+    browsers = {}
+if not isinstance(browsers, dict):
+    browsers = {}
+browser_ok = (browsers.get("capable") is True and not cli_missing
+              and bool(ver.get("current")) and browsers.get("version") == ver.get("current"))
+installs = [i for i in (browsers.get("installations") or []) if isinstance(i, dict) and i.get("install")]
+INSTALL_NAMES = {"chrome": "Chrome", "chromium": "Chromium", "edge": "Edge", "brave": "Brave"}
+
+def install_name(i):
+    return INSTALL_NAMES.get(i, str(i))
+
+def profile_text(install, directory):
+    # Local name, account when signed in, and directory: Chrome names
+    # profiles after their account, so local names repeat.
+    for i in installs:
+        if i.get("install") != install:
+            continue
+        for p in i.get("profiles") or []:
+            if p.get("directory") == directory:
+                parts = [str(p.get("localName") or ""), str(p.get("account") or "")]
+                return " · ".join(x for x in parts if x) + f" ({directory})"
+    return f"{directory} (not found here)"
+
+def choice_text(c):
+    if not isinstance(c, dict) or c.get("install") == "system":
+        return "System default"
+    text = install_name(c.get("install"))
+    if c.get("profile"):
+        text += " · " + profile_text(c.get("install"), c["profile"])
+    if c.get("app"):
+        text += " · app window"
+    return text
+
+def default_choice():
+    d = browsers.get("default")
+    return d if isinstance(d, dict) and d.get("source") == "default" else None
+
+def picker(prefix, sel, own, inherit):
+    # own: this entry's own choice; None means it inherits (a server) or
+    # there is no default choice.
+    rows = []
+    if inherit:
+        rows.append(("inherit", "Inherit default", "inherit", None, own is None,
+                     choice_text(default_choice())))
+        system_now = own is not None and own.get("install") == "system"
+    else:
+        system_now = own is None
+    rows.append(("system", "System default", "system", None, system_now, "The system's default browser"))
+    for n, i in enumerate(installs):
+        profiles = [p for p in (i.get("profiles") or []) if isinstance(p, dict) and p.get("directory")]
+        if not profiles:
+            rows.append((f"i{n}", install_name(i["install"]) + " (last-used profile)", i["install"], None,
+                         own is not None and own.get("install") == i["install"] and not own.get("profile"), ""))
+        for m, p in enumerate(profiles):
+            rows.append((f"i{n}p{m}", install_name(i["install"]) + " · " + profile_text(i["install"], p["directory"]),
+                         i["install"], p["directory"], own is not None and own.get("install") == i["install"]
+                         and own.get("profile") == p["directory"], ""))
+    for key, label, install, directory, current, desc in rows:
+        entry = {"icon": "" if current else "", "label": label,
+                 "action": helper("browser-choose", *sel, install, *([directory] if directory else []))}
+        if desc:
+            entry["description"] = desc
+        entries.append((f"{prefix}.{key}", entry))
+    if own is not None and own.get("install") != "system":
+        on = own.get("app") is True
+        entries.append((f"{prefix}.app", {"icon": "",
+            "label": "App window: " + ("on" if on else "off"),
+            "description": "The server's own pages in a window without tabs",
+            "action": helper("browser-app", *sel, "off" if on else "on")}))
+
+if browser_ok and servers:
+    chosen = browsers.get("servers") if isinstance(browsers.get("servers"), dict) else {}
+    for i, s in enumerate(servers):
+        c = chosen.get(s["server"])
+        own = c if isinstance(c, dict) and c.get("source") == "server" else None
+        entries.append((f"varlatch.openin{i}", {"icon": "",
+            "label": "Open links in" if len(servers) == 1 else f"Open {host(s['server'])} in",
+            "description": choice_text(own) if own else "Inherit default: " + choice_text(default_choice())}))
+        picker(f"varlatch.openin{i}", ("--server", s["server"]), own, True)
+    # A server new to the menu has no choice read yet: read them once.
+    if any(s["server"] not in chosen for s in servers):
+        subprocess.Popen([bin_path, "browser-info"], stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                         stderr=subprocess.DEVNULL, start_new_session=True)
+if browser_ok:
+    entries.append(("varlatch.openindefault", {"icon": "", "label": "Default browser",
+        "description": choice_text(default_choice()) + ", for release notes and servers without a choice"}))
+    picker("varlatch.openindefault", ("--default",), default_choice(), False)
+
 latest_ver = str(ver.get("latest") or "")
 if (ver.get("updateAvailable") and ver.get("install") == "release"
         and len(latest_ver) <= 64
         and re.fullmatch(r"v?[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?", latest_ver)):
     entries.append(("varlatch.update", {"icon": "", "label": "Update CLI",
         "description": f"{ver.get('current')} → {latest_ver}",
-        "action": f"omarchy-launch-floating-terminal-with-presentation {shlex.quote(bin_path)} upgrade-cli {shlex.quote(latest_ver)}"}))
+        "action": "omarchy-launch-floating-terminal-with-presentation " + shlex.quote(helper("upgrade-cli", latest_ver))}))
 if os.environ.get("VARLATCH_RESTART_VERSION"):
     entries.append(("varlatch.restart", {"icon": "\uf021",
         "label": "Restart to load Varlatch for Omarchy " + os.environ["VARLATCH_RESTART_VERSION"],
         "description": "Newer widget code is installed; restarts the Omarchy shell",
         "action": "omarchy restart shell"}))
-status = {"icon": "", "label": "Show full status", "action": f"{bin_path} status-notify"}
+status = {"icon": "", "label": "Show full status", "action": helper("status-notify")}
 if ver.get("current"):
     status["description"] = f"CLI {ver['current']}"
 if not cli_missing:
@@ -1281,7 +1624,7 @@ PY
     ;;
 
   *)
-    echo "Usage: varlatch-menu <has-credentials|status-notify|verify|notify-session <server> <state> <message>|login [server]|login-device [server]|login-cancel|login-check|logout [server]|web [server]|refresh|plugin-info|notify-plugin-update <version>|sync-menu [--restart <version>]|version-info [--force|--max-age <s>]|notify-update <current> <latest> <install>|upgrade-cli [version]|install-cli>" >&2
+    echo "Usage: varlatch-menu <has-credentials|status-notify|verify|notify-session <server> <state> <message>|login [server]|login-open [--system]|login-device [server]|login-cancel|login-check|logout [server]|web [server]|open-notes <version>|browser-info|browser-choose (--server <url>|--default) <choice>|browser-app (--server <url>|--default) <on|off>|refresh|plugin-info|notify-plugin-update <version>|sync-menu [--restart <version>]|version-info [--force|--max-age <s>]|notify-update <current> <latest> <install>|upgrade-cli [version]|install-cli>" >&2
     exit 1
     ;;
 esac
