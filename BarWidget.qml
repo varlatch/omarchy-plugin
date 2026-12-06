@@ -336,20 +336,24 @@ BarWidget {
         var pollStartedMs = (typeof rec.pollStartedAtMs === "number" && rec.pollStartedAtMs > 0
           && (!rec.pollReq || reqId === "" || rec.pollReq === reqId)) ? rec.pollStartedAtMs : 0
         var reqFinMs = waitMatchesReq ? wFin : 0
+        var expMs = Date.parse(rr.pending.expiresAt || "")
+        var hasExp = isFinite(expMs)
         var p = _pendingPoll[s.server]
         if (!p || p.reqId !== reqId) {
           var nextAt = reqFinMs > 0 ? reqFinMs + 60000 : (isStartup ? now : now + 60000)
+          if (hasExp) nextAt = Math.min(nextAt, expMs - 5000)
           p = { reqId: reqId, nextAt: nextAt, delayMs: 60000, attempts: 0, expiredRetries: 0, lastFinishedMs: reqFinMs }
           _pendingPoll[s.server] = p
         } else if (reqFinMs > p.lastFinishedMs) {
           p.lastFinishedMs = reqFinMs
           p.delayMs = 60000
-          if (reqFinMs + 60000 > p.nextAt) p.nextAt = reqFinMs + 60000
+          var afterAction = reqFinMs + 60000
+          if (hasExp) afterAction = Math.min(afterAction, expMs - 5000)
+          if (afterAction > p.nextAt) p.nextAt = afterAction
         }
         // While any action runs for this server, SKIP without tearing down the schedule.
         if (actionInFlight(rec)) continue
-        var expMs = Date.parse(rr.pending.expiresAt || "")
-        var expired = isFinite(expMs) && now >= expMs
+        var expired = hasExp && now >= expMs
         if (expired) {
           if (pollStartedMs >= expMs || p.expiredRetries >= 3) continue
           if (p.expiredRetries === 0 || now >= p.nextAt) {
@@ -364,7 +368,9 @@ BarWidget {
         if (now >= p.nextAt) {
           p.attempts += 1
           p.delayMs = Math.min(p.delayMs * 2, 600000)
-          p.nextAt = now + p.delayMs
+          var nextCandidate = now + p.delayMs
+          if (hasExp && now < expMs - 5000) nextCandidate = Math.min(nextCandidate, expMs - 5000)
+          p.nextAt = nextCandidate
           Quickshell.execDetached([menuHelper, "renewal-poll", s.server])
         }
         continue

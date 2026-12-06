@@ -165,6 +165,50 @@ w.considerRenewals(pendingRow, expMs + 600000);
 w.considerRenewals(pendingRow, expMs + 1200000);
 check("expiry busy retries are bounded (stops after 3)", w.calls.length === 3, w.calls.join("; "));
 
+// Clamping scheduled nextAt to expiresAt - 5 s (initial, backoff, and after a failed action).
+// 1. Initial: wait returns 69 with 30 s left -> must dispatch at expiresAt - 5 s, not 60 s later.
+const shortExpMs = NOW + 30000;
+const SHORT_PENDING = { requestedAt: "2026-12-06T12:00:00Z", expiresAt: new Date(shortExpMs).toISOString(), url: "https://vl.example.com/me/renewals/rr_short" };
+const shortRow = [server({ state: "warning" }, { enrolled: true, pending: SHORT_PENDING })];
+const W69_SHORT = { req: "rr_short", url: SHORT_PENDING.url, expiresAt: SHORT_PENDING.expiresAt, code: 69, outcome: "unreachable", credentialId: "crd_1", at: NOW / 1000, finishedAtMs: NOW };
+w = widget(true, { servers: { "https://vl.example.com": { waitEnded: W69_SHORT } } });
+w._renewSeen["https://vl.example.com"] = true;
+w.considerRenewals(shortRow, NOW + 1000, NOW + 1000);
+w.considerRenewals(shortRow, shortExpMs - 6000, shortExpMs - 6000);
+check("30 s left after 69: waits until expiresAt - 5 s", w.calls.length === 0, w.calls.join("; "));
+w.considerRenewals(shortRow, shortExpMs - 5000, shortExpMs - 5000);
+check("30 s left after 69: dispatches renewal-poll at expiresAt - 5 s",
+  w.calls.length === 1 && w.calls[0] === "renewal-poll https://vl.example.com", w.calls.join("; "));
+w.considerRenewals(shortRow, shortExpMs - 2000, shortExpMs - 2000);
+check("after pre-expiry poll at expiresAt - 5 s: does not spam before expiresAt",
+  w.calls.length === 1, w.calls.join("; "));
+
+// 2. Backoff: first poll at +60 s with 150 s total (next backoff +120 s = +180 s > expiresAt - 5 s) -> clamped to expiresAt - 5 s.
+const medExpMs = NOW + 150000;
+const MED_PENDING = { requestedAt: "2026-12-06T12:00:00Z", expiresAt: new Date(medExpMs).toISOString(), url: "https://vl.example.com/me/renewals/rr_med" };
+const medRow = [server({ state: "warning" }, { enrolled: true, pending: MED_PENDING })];
+const W69_MED = { req: "rr_med", url: MED_PENDING.url, expiresAt: MED_PENDING.expiresAt, code: 69, outcome: "unreachable", credentialId: "crd_1", at: NOW / 1000, finishedAtMs: NOW };
+w = widget(true, { servers: { "https://vl.example.com": { waitEnded: W69_MED } } });
+w._renewSeen["https://vl.example.com"] = true;
+w.considerRenewals(medRow, NOW + 60000, NOW + 60000);
+w.considerRenewals(medRow, medExpMs - 5000, medExpMs - 5000);
+check("backoff clamped to expiresAt - 5 s: dispatches second renewal-poll before expiry",
+  w.calls.length === 2 && w.calls[1] === "renewal-poll https://vl.example.com", w.calls.join("; "));
+
+// 3. Failed action (Cancel 69 with 30 s left): must not push nextAt past expiresAt - 5 s.
+const actExpMs = NOW + 40000;
+const ACT_PENDING = { requestedAt: "2026-12-06T12:00:00Z", expiresAt: new Date(actExpMs).toISOString(), url: "https://vl.example.com/me/renewals/rr_act" };
+const actRow = [server({ state: "warning" }, { enrolled: true, pending: ACT_PENDING })];
+const W69_ACT = { req: "rr_act", url: ACT_PENDING.url, expiresAt: ACT_PENDING.expiresAt, code: 69, outcome: "unreachable", credentialId: "crd_1", at: NOW / 1000, finishedAtMs: NOW };
+w = widget(true, { servers: { "https://vl.example.com": { waitEnded: W69_ACT } } });
+w._renewSeen["https://vl.example.com"] = true;
+w.considerRenewals(actRow, NOW + 1000, NOW + 1000);
+w.renewalInfo = { servers: { "https://vl.example.com": { waitEnded: Object.assign({}, W69_ACT, { finishedAtMs: NOW + 10000 }) } } };
+w.considerRenewals(actRow, NOW + 11000, NOW + 11000);
+w.considerRenewals(actRow, actExpMs - 5000, actExpMs - 5000);
+check("failed action (Cancel 69) does not push nextAt past expiresAt - 5 s",
+  w.calls.length === 1 && w.calls[0] === "renewal-poll https://vl.example.com", w.calls.join("; "));
+
 // Once helper took the lock and started a poll at or after expiresAt (pollStartedAtMs >= expiresAt): stops immediately.
 w = widget(true, { servers: { "https://vl.example.com": { waitEnded: W69 } } });
 w._renewSeen["https://vl.example.com"] = true;

@@ -44,8 +44,12 @@ rr_set() {
 }
 # One --json document, as `session renew --remote` prints it.
 renew_doc() { # <outcome> <url> <rule> <retryAfter> <message>
-  jq -n --arg s "$server" --arg o "$1" --arg u "$2" --arg r "$3" --arg ra "$4" --arg m "$5" \
-    '{version: 1, server: $s, outcome: $o, requestId: (if $u == "" then null else "rr_1" end), url: (if $u == "" then null else $u end),
+  local rid=""
+  if [ -n "$2" ]; then
+    rid=${2##*/me/renewals/}; rid=${rid%%\?*}; rid=${rid%%#*}
+  fi
+  jq -n --arg s "$server" --arg o "$1" --arg u "$2" --arg rid "$rid" --arg r "$3" --arg ra "$4" --arg m "$5" \
+    '{version: 1, server: $s, outcome: $o, requestId: (if $u == "" then null else $rid end), url: (if $u == "" then null else $u end),
       expiresAt: null, credentialExpiresAt: null, rule: (if $r == "" then null else $r end),
       retryAfter: (if $ra == "" then null else $ra end), message: $m}'
 }
@@ -171,7 +175,8 @@ case "${1:-}" in
       esac
       shift
     done
-    page="$server/me/renewals/rr_1"
+    existing_page=$(rr_get "$server" 'if (.pending.url | type) == "string" and .pending.url != "" then .pending.url else empty end' 2>/dev/null || true)
+    page="${existing_page:-$server/me/renewals/rr_1}"
     case "$sub" in
       renew)
         if $cancel; then
@@ -202,15 +207,19 @@ case "${1:-}" in
           # As from varlatch#559: nothing to cancel is exit 0, outcome none.
           renew_doc none "" "" "" "No remote renewal request is outstanding: nothing to cancel."; exit 0
         fi
+        trap 'echo "renew-exited $server $$" >> "$HOME/calls.log"' EXIT
+        trap 'exit 143' TERM INT HUP
         outcome=${FAKE_RENEW:-approve}
         [ "$outcome" = refuse-cooldown ] || [ "$outcome" = refuse-disabled ] || [ "$outcome" = hang ] || [ "$outcome" = unreachable ] \
           || [ "$outcome" = unreachable-null-url ] \
           || [ "$outcome" = crash ] || [ "$outcome" = not-enrolled ] || [ "$outcome" = empty-77 ] || [ "$outcome" = missing-79 ] || [ "$outcome" = empty-unknown ] \
-          || rr_set "$server" ".pending = {requestedAt: \"2099-01-01T00:00:00Z\", expiresAt: \"2099-01-01T00:10:00Z\", url: \"$page\"}"
+          || rr_set "$server" "if .pending == null then .pending = {requestedAt: \"2099-01-01T00:00:00Z\", expiresAt: \"2099-01-01T00:10:00Z\", url: \"$page\"} else . end"
         echo "renew-started $server" >> "$HOME/calls.log"
         sleep "${FAKE_RENEW_SLEEP:-0}"
         case "$outcome" in
-          approve) rr_set "$server" '.pending = null | .lastOutcome = "approved"'
+          approve)
+            echo "renew-settled $server ${page##*/me/renewals/} approved" >> "$HOME/calls.log"
+            rr_set "$server" '.pending = null | .lastOutcome = "approved"'
             renew_doc approved "$page" "" "" "Renewed session stored."; exit 0 ;;
           deny) rr_set "$server" '.pending = null | .lastOutcome = "denied"'
             renew_doc denied "$page" "" "" "The renewal request was denied."; exit 77 ;;

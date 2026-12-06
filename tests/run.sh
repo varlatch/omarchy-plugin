@@ -1116,16 +1116,50 @@ jq --argjson p "$other" --arg b "$BOOT" '.servers["https://vl.example.com"].run 
 "$H" renew-cancel "$SRV"
 check "and cancel never signals it" "kill -0 $other 2>/dev/null"
 kill "$other" 2>/dev/null; wait "$other" 2>/dev/null
-rr_status false true "$RR_ON"; rm -f "$R"
+rr_status false true "$RR_ON"; rm -f "$R"; : > "$T/calls.log"
 FAKE_RENEW=hang "$H" renew-remote "$SRV" --auto & bg=$!
 wait_run renew
-"$H" renewal-disable "$SRV"
-check "turning it off beside a waiting run leaves that run alone (cancel can still stop it)" \
-  "kill -0 $bg 2>/dev/null && jq -e '.servers[\"https://vl.example.com\"] | .run.kind == \"renew\" and .result.kind == \"disable\"' '$R' >/dev/null" "$(cat "$R")"
-"$H" renew-cancel "$SRV"
-for _ in $(seq 1 50); do kill -0 "$bg" 2>/dev/null || break; sleep 0.1; done
-check "and cancel then stops it" "! kill -0 $bg 2>/dev/null"
-wait "$bg" 2>/dev/null
+wait_pid=$(jq -r '.servers["https://vl.example.com"].run.pid' "$R")
+"$H" renewal-disable "$SRV"; dis_rc=$?
+for _ in $(seq 1 20); do kill -0 "$bg" 2>/dev/null || break; sleep 0.1; done
+wait_alive=no; kill -0 "$wait_pid" 2>/dev/null && wait_alive=yes
+bg_alive=no; kill -0 "$bg" 2>/dev/null && bg_alive=yes
+kill -TERM -- "-$wait_pid" "$wait_pid" "$bg" 2>/dev/null || true
+wait "$bg" 2>/dev/null || true
+exit_line=$(grep -n "^renew-exited $SRV $wait_pid\$" "$T/calls.log" | head -n1 | cut -d: -f1)
+dis_line=$(grep -n '^cli session remote-renewal disable ' "$T/calls.log" | head -n1 | cut -d: -f1)
+check "Disable stops running --wait child strictly before disable CLI starts" \
+  "[ $dis_rc -eq 0 ] && [ '$wait_alive' = no ] && [ '$bg_alive' = no ] && [ -n '$exit_line' ] && [ -n '$dis_line' ] && [ '$exit_line' -lt '$dis_line' ] && jq -e '.servers[\"https://vl.example.com\"] | (has(\"run\") | not) and .result.kind == \"disable\"' '$R' >/dev/null" "rc=$dis_rc wait_pid=$wait_pid wait_alive=$wait_alive bg_alive=$bg_alive exit_line=$exit_line dis_line=$dis_line; $(calls; cat "$R")"
+
+rr_status false true "$RR_ON"; rm -f "$R"; : > "$T/calls.log"
+FAKE_RENEW=hang "$H" renew-remote "$SRV" --auto & bg=$!
+wait_run renew
+wait_pid=$(jq -r '.servers["https://vl.example.com"].run.pid' "$R")
+FAKE_ENABLE=confirmed "$H" renewal-enable "$SRV"; en_rc=$?
+for _ in $(seq 1 20); do kill -0 "$bg" 2>/dev/null || break; sleep 0.1; done
+wait_alive=no; kill -0 "$wait_pid" 2>/dev/null && wait_alive=yes
+bg_alive=no; kill -0 "$bg" 2>/dev/null && bg_alive=yes
+kill -TERM -- "-$wait_pid" "$wait_pid" "$bg" 2>/dev/null || true
+wait "$bg" 2>/dev/null || true
+exit_line=$(grep -n "^renew-exited $SRV $wait_pid\$" "$T/calls.log" | head -n1 | cut -d: -f1)
+en_line=$(grep -n '^cli session remote-renewal enable ' "$T/calls.log" | head -n1 | cut -d: -f1)
+check "Enable stops running --wait child strictly before enable CLI starts" \
+  "[ $en_rc -eq 0 ] && [ '$wait_alive' = no ] && [ '$bg_alive' = no ] && [ -n '$exit_line' ] && [ -n '$en_line' ] && [ '$exit_line' -lt '$en_line' ] && jq -e '.servers[\"https://vl.example.com\"] | (has(\"run\") | not) and .result.kind == \"enable\"' '$R' >/dev/null" "rc=$en_rc wait_pid=$wait_pid wait_alive=$wait_alive bg_alive=$bg_alive exit_line=$exit_line en_line=$en_line; $(calls; cat "$R")"
+
+rr_status false true "$RR_ON"; rm -f "$R"; : > "$T/calls.log"
+FAKE_RENEW=hang "$H" renew-remote "$SRV" --auto & bg=$!
+wait_run renew
+wait_pid=$(jq -r '.servers["https://vl.example.com"].run.pid' "$R")
+"$H" renewal-cleanup; cl_rc=$?
+for _ in $(seq 1 20); do kill -0 "$bg" 2>/dev/null || break; sleep 0.1; done
+wait_alive=no; kill -0 "$wait_pid" 2>/dev/null && wait_alive=yes
+bg_alive=no; kill -0 "$bg" 2>/dev/null && bg_alive=yes
+kill -TERM -- "-$wait_pid" "$wait_pid" "$bg" 2>/dev/null || true
+wait "$bg" 2>/dev/null || true
+exit_line=$(grep -n "^renew-exited $SRV $wait_pid\$" "$T/calls.log" | head -n1 | cut -d: -f1)
+cl_line=$(grep -n '^cli session cleanup ' "$T/calls.log" | head -n1 | cut -d: -f1)
+check "Cleanup stops running --wait child strictly before cleanup CLI starts" \
+  "[ $cl_rc -eq 0 ] && [ '$wait_alive' = no ] && [ '$bg_alive' = no ] && [ -n '$exit_line' ] && [ -n '$cl_line' ] && [ '$exit_line' -lt '$cl_line' ] && jq -e '.servers[\"https://vl.example.com\"] | has(\"run\") | not' '$R' >/dev/null" "rc=$cl_rc wait_pid=$wait_pid wait_alive=$wait_alive bg_alive=$bg_alive exit_line=$exit_line cl_line=$cl_line; $(calls; cat "$R")"
 
 section "remote renewal: ask on phone and retryAfter"
 rr_status false false "$(jq -c '.lastOutcome = "refused" | .retryAfter = "2099-01-01T01:00:00Z"' <<<"$RR_ON")"
@@ -1234,6 +1268,9 @@ rr_status false true "$(jq -c --argjson p "$PENDING" '.pending = $p' <<<"$RR_OFF
 check "disabled server with a waiting request: waiting row and cancel still show, Ask on phone hidden" \
   "menu_has 'has(\"varlatch.rrwait0\") and has(\"varlatch.rrcancel0\") and (has(\"varlatch.rrask0\") | not)'" \
   "$(menu_json | jq -c 'with_entries(select(.key | startswith("varlatch.rr")))')"
+: > "$T/calls.log"; "$H" renew-remote "$SRV"
+check "disabled server with a waiting request: manual ask on phone refuses without running session renew --remote" \
+  "[ \"\$(renews)\" = 0 ] && ! calls | grep -q 'cli session renew' && calls | grep -q 'Turned off for this session. Sign in again to turn it on.'" "$(calls)"
 : > "$T/calls.log"; "$H" renew-remote "$SRV" --resume
 check "disabled server with a waiting request: --resume never runs session renew --remote" \
   "[ \"\$(renews)\" = 0 ] && ! calls | grep -q 'cli session renew'" "$(calls)"
@@ -1271,12 +1308,12 @@ check "69 with pending kept: records hadPending and finishedAtMs, clears run, me
 : > "$T/calls.log"; "$H" renew-remote "$SRV" --resume
 check "after 69 with pending kept (same req rr_1): --resume does not start another session renew --remote" \
   "[ \"\$(renews)\" = 0 ] && ! calls | grep -q 'cli session renew'" "$(calls)"
-# Old waitEnded (req=rr_1) kept, NEW request rr_2 pending on same credential: --resume MUST run for rr_2.
+# Old waitEnded (req=rr_1) kept, NEW request rr_2 pending on same credential: --resume MUST run for rr_2 and settle rr_2.
 PENDING_RR2='{"requestedAt":"2099-01-01T00:05:00Z","expiresAt":"2099-01-01T00:15:00Z","url":"https://vl.example.com/me/renewals/rr_2"}'
 rr_status false true "$(jq -c --argjson p "$PENDING_RR2" '.pending = $p' <<<"$RR_ON")"
 : > "$T/calls.log"; FAKE_RENEW=approve "$H" renew-remote "$SRV" --resume
-check "with waitEnded.req=rr_1 and new rr_2 pending: --resume runs for rr_2 (matches request id)" \
-  "[ \"\$(renews)\" = 1 ] && [ \"\$(result .outcome)\" = approved ]" "$(calls; cat "$R")"
+check "with waitEnded.req=rr_1 and new rr_2 pending: --resume settles rr_2 (fake keeps seeded request id)" \
+  "[ \"\$(renews)\" = 1 ] && [ \"\$(result .outcome)\" = approved ] && calls | grep -qx 'renew-settled https://vl.example.com rr_2 approved' && ! calls | grep -q 'renew-settled https://vl.example.com rr_1' && [ \"\$(rr_field .pending)\" = null ]" "$(calls; cat "$R")"
 # Restore pending rr_1 + 69 waitEnded for poll tests below.
 rr_status false true "$RR_ON"; rm -f "$R"
 FAKE_RENEW=unreachable-pending "$H" renew-remote "$SRV"
