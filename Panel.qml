@@ -395,7 +395,13 @@ Panel {
     var finishedMs = recent ? (typeof r.finishedAtMs === "number" && r.finishedAtMs > 0
       ? r.finishedAtMs : (typeof r.at === "number" ? r.at * 1000 : 0)) : 0
     if (rr.pending !== null) {
-      if (explainRecent) return String(explain.text || "") || outcomeWords(explain.outcome)
+      var pendUrl = typeof rr.pending.url === "string" ? rr.pending.url : ""
+      var pendMatch = pendUrl.match(/\/me\/renewals\/([^/?#]+)/)
+      var pendReq = pendMatch && pendMatch[1] ? pendMatch[1] : ""
+      var expReq = explain && typeof explain.req === "string" ? explain.req : ""
+      if (explainRecent && (pendReq === "" || expReq === "" || expReq === pendReq)) {
+        return String(explain.text || "") || outcomeWords(explain.outcome)
+      }
       return ""
     }
     // A newer 69/75 or run result wins over a status snapshot started before it finished.

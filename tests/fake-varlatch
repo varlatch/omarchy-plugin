@@ -296,6 +296,9 @@ case "${1:-}" in
       case "$1" in --server) server=$2; shift ;; --json) ;; *) exit 64 ;; esac
       shift
     done
+    trap 'echo "whoami-exited $server" >> "$HOME/calls.log"' EXIT
+    trap 'exit 143' TERM INT HUP
+    echo "whoami-started $server" >> "$HOME/calls.log"
     sleep "${FAKE_WHOAMI_SLEEP:-0}"
     # Simulates the CLI's beforeContact(server) settling an outstanding request.
     case "${FAKE_WHOAMI:-pending}" in

@@ -261,7 +261,8 @@ BarWidget {
 
   // The automatic runs and level-triggered whoami resume:
   // - At start-up (first poll seeing a server), a non-disabled server with a
-  //   waiting request and no previous 69/75 result uses `renew-remote --resume`.
+  //   waiting request and no previous 69/75 result for that request id uses
+  //   `renew-remote --resume`.
   // - Level-triggered on every applied status read, timer tick, and
   //   renewal.json update: while `pending` is set and either the server is
   //   disabled or a --wait/cancel run for that request id ended 69/75, one
@@ -270,8 +271,9 @@ BarWidget {
   //   While any wait/cancel/enable/disable/cleanup/poll action runs, the tick
   //   SKIPS without tearing the schedule down, so a stale status read or a
   //   failed Cancel/Disable (e.g. 69) never loses the retry. Past expiresAt,
-  //   the final settle attempt counts done only once the helper records
-  //   `pollAtMs >= expiresAt`, with bounded retries when busy.
+  //   the final settle attempt counts done only once the helper records a
+  //   poll that STARTED at or after expiresAt (`pollStartedAtMs >= expiresAt`),
+  //   with bounded retries when busy.
   // - Otherwise once per source credential, when expiring or expired <= 24h,
   //   enrolled, not disabled, no recorded outcome, and no chainEndPending,
   //   starts `renew-remote --auto`.
@@ -317,7 +319,9 @@ BarWidget {
         }
       }
       var reqId = rr.pending !== null ? requestIdOf(rr.pending) : ""
-      var waitMatchesReq = !!(w && (reqId === "" || !w.req || w.req === reqId))
+      var wReq = w && typeof w.req === "string" && w.req !== "" ? w.req
+        : (w && typeof w.url === "string" && w.url !== "" ? requestIdOf(w) : "")
+      var waitMatchesReq = !!(w && (reqId === "" || wReq === "" || wReq === reqId))
       var isStartup = _renewSeen[s.server] !== true
       if (isStartup) {
         _renewSeen[s.server] = true
@@ -329,23 +333,25 @@ BarWidget {
       if (rr.pending !== null) {
         var needsResume = rr.disabled || waitMatchesReq
         if (!needsResume) continue
-        var pollAtMs = typeof rec.pollAtMs === "number" && rec.pollAtMs > 0 ? rec.pollAtMs : 0
+        var pollStartedMs = (typeof rec.pollStartedAtMs === "number" && rec.pollStartedAtMs > 0
+          && (!rec.pollReq || reqId === "" || rec.pollReq === reqId)) ? rec.pollStartedAtMs : 0
+        var reqFinMs = waitMatchesReq ? wFin : 0
         var p = _pendingPoll[s.server]
         if (!p || p.reqId !== reqId) {
-          var nextAt = wFin > 0 ? wFin + 60000 : (isStartup ? now : now + 60000)
-          p = { reqId: reqId, nextAt: nextAt, delayMs: 60000, attempts: 0, expiredRetries: 0, lastFinishedMs: wFin }
+          var nextAt = reqFinMs > 0 ? reqFinMs + 60000 : (isStartup ? now : now + 60000)
+          p = { reqId: reqId, nextAt: nextAt, delayMs: 60000, attempts: 0, expiredRetries: 0, lastFinishedMs: reqFinMs }
           _pendingPoll[s.server] = p
-        } else if (wFin > p.lastFinishedMs) {
-          p.lastFinishedMs = wFin
+        } else if (reqFinMs > p.lastFinishedMs) {
+          p.lastFinishedMs = reqFinMs
           p.delayMs = 60000
-          if (wFin + 60000 > p.nextAt) p.nextAt = wFin + 60000
+          if (reqFinMs + 60000 > p.nextAt) p.nextAt = reqFinMs + 60000
         }
         // While any action runs for this server, SKIP without tearing down the schedule.
         if (actionInFlight(rec)) continue
         var expMs = Date.parse(rr.pending.expiresAt || "")
         var expired = isFinite(expMs) && now >= expMs
         if (expired) {
-          if (pollAtMs >= expMs || p.expiredRetries >= 3) continue
+          if (pollStartedMs >= expMs || p.expiredRetries >= 3) continue
           if (p.expiredRetries === 0 || now >= p.nextAt) {
             var retryDelay = Math.min(60000 * Math.pow(2, p.expiredRetries), 600000)
             p.expiredRetries += 1
@@ -574,6 +580,11 @@ BarWidget {
               : "Credential for " + shortHost(s.server) + " expires soon (" + remainingText(s.expiresAt, now) + ")."])
         }
       }
+    }
+    if (!isProbe) {
+      // Preserve probe results from an earlier Verify on matching
+      // server+credential rows when a newer offline refresh completes after it.
+      list = mergeProbeResults(list, root.servers || [])
     }
     root._notified = notified
     root.statusStartedMs = startedMs > 0 ? startedMs : now

@@ -954,6 +954,45 @@ busy_alive() {
   [[ "$pid" =~ ^[0-9]+$ ]] && { [ -z "$boot" ] || [ "$boot" = "$(boot_id)" ]; } && kill -0 "$pid" 2>/dev/null
 }
 
+# Stop any running background whoami poll for server ($1): signal its
+# process group and wait until it exits and releases the per-server lock,
+# leaving a real --wait (kind "renew") or enable confirmation alone.
+stop_poll() {
+  local s=$1 run kind pid lock_file
+  [ -f "$RENEWAL_FILE" ] || return 0
+  lock_file="$STATE_DIR/renewal-$(printf '%s' "$s" | sha256sum | cut -c1-16).lock"
+  for _ in $(seq 1 75); do
+    run=$(renewal_run "$s" || true)
+    kind=$(jq -r '.kind // empty' <<<"$run" 2>/dev/null || true)
+    if [ "$kind" = renew ] || [ "$kind" = enable ]; then
+      return 0
+    fi
+    if [ "$kind" = poll ]; then
+      renewal_edit '.servers[$s].stopping = true' --arg s "$s" || true
+      pid=$(jq -r '.pid // empty' <<<"$run")
+      if [[ "$pid" =~ ^[0-9]+$ ]]; then
+        kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+      fi
+    fi
+    if [ ! -e "$lock_file" ] || (exec 6>"$lock_file"; flock -n 6); then
+      [ "$kind" = poll ] && renewal_edit '.servers[$s] |= ((. // {}) | if .run.kind == "poll" then del(.run, .stopping) else . end)' --arg s "$s" || true
+      return 0
+    fi
+    sleep 0.2
+  done
+  return 1
+}
+
+# Stop any running background whoami polls across all servers (for cleanup).
+stop_all_polls() {
+  local s
+  [ -f "$RENEWAL_FILE" ] || return 0
+  for s in $(jq -r '.servers // {} | to_entries[] | select(.value.run.kind == "poll") | .key | @base64' "$RENEWAL_FILE" 2>/dev/null); do
+    s=$(printf '%s' "$s" | base64 -d)
+    stop_poll "$s" || true
+  done
+}
+
 # Run the CLI ($@) in its own session, recording it as $RUN_SERVER's
 # running step of kind $RUN_KIND (with $RUN_URL and $RUN_EXPIRES), so
 # cancel can stop it. Its standard output comes back in $RUN_OUT through a
@@ -1032,7 +1071,14 @@ case "${1:-}" in
       # One sign-in at a time: a second click re-opens the pending link.
       exec "$0" login-open
     fi
-    trap 'login_idle; refresh_widget' EXIT
+    login_busy=false
+    if [ -f "$RENEWAL_FILE" ]; then
+      login_busy=true
+      renewal_edit '.servers[$s] = ((.servers[$s] // {}) | .busy = {kind: "login", pid: ($p | tonumber), boot: $b})' \
+        --arg s "$server" --arg p "$$" --arg b "$(boot_id)" || true
+      stop_poll "$server" || true
+    fi
+    trap 'if [ "$login_busy" = true ]; then renewal_edit ".servers[\$s] |= ((. // {}) | del(.busy))" --arg s "$server" || true; fi; login_idle; refresh_widget' EXIT
     ttl_args
     # The sign-in link holds the callback's nonce, so the CLI's transcript
     # stays in memory: it comes through a pipe, never a file, and the link
@@ -1084,7 +1130,9 @@ case "${1:-}" in
       msg="Sign-in to $host failed: $(said | grep -v '^ ' | tail -n 2 | tr '\n' ' ')"
       if device_capable; then
         # The notification waits for an answer, so end this sign-in first.
-        trap - EXIT; login_idle; refresh_widget
+        trap - EXIT
+        if [ "$login_busy" = true ]; then renewal_edit '.servers[$s] |= ((. // {}) | del(.busy))' --arg s "$server" || true; fi
+        login_idle; refresh_widget
         choice=$(notify-send -a Varlatch -u critical -A "device=Use another device" --wait "Varlatch" "$msg" || true)
         [ "$choice" = "device" ] && exec "$0" login-device "$server"
       else
@@ -1130,7 +1178,14 @@ case "${1:-}" in
       done
     fi
     out=$(mktemp); err=$(mktemp); qr=""
-    trap 'rm -f "$out" "$err" "$qr"; login_idle; refresh_widget' EXIT
+    login_busy=false
+    if [ -f "$RENEWAL_FILE" ]; then
+      login_busy=true
+      renewal_edit '.servers[$s] = ((.servers[$s] // {}) | .busy = {kind: "login", pid: ($p | tonumber), boot: $b})' \
+        --arg s "$server" --arg p "$$" --arg b "$(boot_id)" || true
+      stop_poll "$server" || true
+    fi
+    trap 'rm -f "$out" "$err" "$qr"; if [ "$login_busy" = true ]; then renewal_edit ".servers[\$s] |= ((. // {}) | del(.busy))" --arg s "$server" || true; fi; login_idle; refresh_widget' EXIT
     ttl_args
     if ! "${CLI[@]}" login --server "$server" --start --json "${TTL[@]}" >"$out" 2>"$err"; then
       notify-send -a Varlatch -u critical "Varlatch" \
@@ -1225,7 +1280,12 @@ case "${1:-}" in
 
   logout)
     args=(logout)
-    [ -n "${2:-}" ] && args+=(--server "$2")
+    if [ -n "${2:-}" ]; then
+      stop_poll "$2" || true
+      args+=(--server "$2")
+    else
+      stop_all_polls || true
+    fi
     out=$("${CLI[@]}" "${args[@]}" 2>&1) || { notify "$out"; refresh_widget; exit 1; }
     notify "$out"
     refresh_widget
@@ -1370,6 +1430,8 @@ PY
       [ "$mode" = manual ] && notify "Asking on your phone needs a newer Varlatch CLI."
       exit 0
     fi
+    # User action ("Ask on phone"): stop any running background whoami poll first.
+    [ "$mode" = manual ] && { stop_poll "$server" || true; }
     # One step per server: a run already waiting is the one to see through.
     if ! renewal_lock "$server" 0; then
       [ "$mode" = manual ] && notify "A remote renewal for $(host_of "$server") is already under way."
@@ -1382,9 +1444,16 @@ PY
       resume)
         jq -e '.remoteRenewal | .pending != null and (.disabled | not)' <<<"$entry" >/dev/null || exit 0
         cred_now=$(jq -r '.credentialId // empty' <<<"$entry")
-        if jq -e --arg s "$server" --arg c "$cred_now" \
-            '(.servers[$s].waitEnded | type == "object" and ((.credentialId // "") == $c))
-             or (.servers[$s].result | (.kind == "renew" or .kind == "cancel") and (.code == 69 or .code == 75) and ((.credentialId // "") == $c))' \
+        pending_url_now=$(jq -r 'if (.remoteRenewal.pending.url | type) == "string" then .remoteRenewal.pending.url else empty end' <<<"$entry")
+        req_now=$(req_id_of_url "$pending_url_now")
+        if jq -e --arg s "$server" --arg c "$cred_now" --arg r "$req_now" '
+            def req_match:
+              if (.req | type) == "string" and .req != "" and $r != "" then .req == $r
+              elif (.url | type) == "string" and .url != "" and $r != "" then (.url | split("?")[0] | split("#")[0] | endswith("/me/renewals/" + $r))
+              else true end;
+            (.servers[$s].waitEnded | type == "object" and ((.credentialId // "") == $c) and req_match)
+            or ((.servers[$s].waitEnded | type != "object")
+                and (.servers[$s].result | (.kind == "renew" or .kind == "cancel") and (.code == 69 or .code == 75) and ((.credentialId // "") == $c) and req_match))' \
             "$RENEWAL_FILE" >/dev/null 2>&1; then
           exit 0
         fi ;;
@@ -1539,6 +1608,7 @@ PY
     # same command without --no-wait waits for the confirmation.
     server=${2:?server}
     renewal_capable || { notify "Remote renewal needs a newer Varlatch CLI."; exit 0; }
+    stop_poll "$server" || true
     if ! renewal_lock "$server" 0; then
       notify "A remote renewal step for $(host_of "$server") is already under way."
       exit 0
@@ -1600,6 +1670,12 @@ PY
     trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
     renewal_edit '.servers[$s] = ((.servers[$s] // {}) | .busy = {kind: "disable", pid: ($p | tonumber), boot: $b})' \
       --arg s "$server" --arg p "$$" --arg b "$(boot_id)" || true
+    # Stop any running background whoami poll before disabling so it cannot
+    # install a successor mid-Disable (leaves a --wait child alone).
+    if ! stop_poll "$server"; then
+      notify-send -a Varlatch -u critical "Varlatch" "Remote renewal for $(host_of "$server") could not be turned off: a background check is still running. Try again."
+      exit 1
+    fi
     run_cli session remote-renewal disable --server "$server" >/dev/null 2>"$RUN_ERR" && rc=0 || rc=$?
     case "$rc" in
       0) words="Remote renewal is off" ;;
@@ -1625,6 +1701,7 @@ PY
     trap 'rm -f "$RUN_ERR"; renewal_edit "del(.cleanupBusy)" || true' EXIT
     trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
     renewal_edit '.cleanupBusy = {pid: ($p | tonumber), boot: $b}' --arg p "$$" --arg b "$(boot_id)" || true
+    stop_all_polls || true
     out=$(run_cli session cleanup --json 2>"$RUN_ERR") && rc=0 || rc=$?
     not_tip=$(jq -r '[.servers[]?.chainEnds[]? | select(.answer == "not-tip")] | length' <<<"$out" 2>/dev/null || echo 0)
     too_old=$(jq -r '[.servers[]?.chainEnds[]? | select(.answer == "too-old")] | length' <<<"$out" 2>/dev/null || echo 0)
@@ -1682,26 +1759,39 @@ PY
     # (after a --wait ended 69/75, or for a disabled server): `whoami`
     # contacts the server and runs the CLI's beforeContact/Resume pass
     # without ever creating a new request. Recorded as kind "poll" so
-    # renew-cancel can stop a slow whoami instead of timing out on the lock;
-    # pollAtMs is written only after whoami runs to completion.
+    # user actions (Disable, Enable, Cancel, Cleanup, Ask, Renew) can stop a
+    # slow whoami before starting their CLI child; pollStartedAtMs records
+    # the attempt's START time and is written only after whoami completes.
     server=${2:?server}
     renewal_capable || exit 0
     renewal_lock "$server" 0 || exit 0
+    if [ -f "$RENEWAL_FILE" ]; then
+      bpid=$(jq -r --arg s "$server" '.servers[$s].busy.pid // empty' "$RENEWAL_FILE" 2>/dev/null || true)
+      bboot=$(jq -r --arg s "$server" '.servers[$s].busy.boot // empty' "$RENEWAL_FILE" 2>/dev/null || true)
+      if [ -n "$bpid" ] && busy_alive "$bpid" "$bboot"; then exit 0; fi
+      cpid=$(jq -r '.cleanupBusy.pid // empty' "$RENEWAL_FILE" 2>/dev/null || true)
+      cboot=$(jq -r '.cleanupBusy.boot // empty' "$RENEWAL_FILE" 2>/dev/null || true)
+      if [ -n "$cpid" ] && busy_alive "$cpid" "$cboot"; then exit 0; fi
+    fi
     before=$(server_entry "$server" || true)
     [ -n "$before" ] || exit 0
     jq -e '.remoteRenewal.pending != null' <<<"$before" >/dev/null || exit 0
     before_cred=$(jq -r '.credentialId // empty' <<<"$before")
+    before_url=$(jq -r 'if (.remoteRenewal.pending.url | type) == "string" then .remoteRenewal.pending.url else empty end' <<<"$before")
+    poll_req=$(req_id_of_url "$before_url")
     RUN_ERR=$(mktemp)
     trap 'rm -f "$RUN_ERR"' EXIT
     trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
     renewal_edit '.servers[$s] = ((.servers[$s] // {}) | del(.stopping))' --arg s "$server"
+    poll_started_ms=$(jq -n '(now * 1000 | floor)')
     RUN_SERVER=$server RUN_KIND=poll RUN_URL="" RUN_EXPIRES=""
     run_recorded whoami --server "$server" --json
     if run_stopped; then
-      renewal_edit '.servers[$s] |= ((. // {}) | del(.run))' --arg s "$server"
+      renewal_edit '.servers[$s] |= ((. // {}) | del(.run, .stopping))' --arg s "$server"
       exit 0
     fi
-    renewal_edit '.servers[$s] |= ((. // {}) | del(.run, .stopping) | .pollAtMs = (now * 1000 | floor))' --arg s "$server"
+    renewal_edit '.servers[$s] |= ((. // {}) | del(.run, .stopping) | .pollStartedAtMs = ($ps | tonumber) | .pollReq = (if $pr == "" then null else $pr end))' \
+      --arg s "$server" --arg ps "$poll_started_ms" --arg pr "$poll_req"
     after=$(server_entry "$server" || true)
     if [ -n "$after" ] && jq -e '.remoteRenewal.pending == null' <<<"$after" >/dev/null; then
       renewal_edit '.servers[$s] |= ((. // {}) | del(.waitEnded) | if (.result.kind == "renew" or .result.kind == "cancel") and (.result.code == 69 or .result.code == 75) then del(.result) else . end)' --arg s "$server"

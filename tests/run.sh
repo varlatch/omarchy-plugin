@@ -1269,13 +1269,22 @@ FAKE_RENEW=unreachable-pending "$H" renew-remote "$SRV"
 check "69 with pending kept: records hadPending and finishedAtMs, clears run, menu keeps waiting + cancel" \
   "jq -e '.servers[\"https://vl.example.com\"] | (has(\"run\") | not) and .result.code == 69 and .result.hadPending == true and (.result.finishedAtMs | type) == \"number\"' '$R' >/dev/null && \"\$H\" sync-menu && menu_has 'has(\"varlatch.rrwait0\") and has(\"varlatch.rrcancel0\")'" "$(cat "$R")"
 : > "$T/calls.log"; "$H" renew-remote "$SRV" --resume
-check "after 69 with pending kept: --resume does not start another session renew --remote" \
+check "after 69 with pending kept (same req rr_1): --resume does not start another session renew --remote" \
   "[ \"\$(renews)\" = 0 ] && ! calls | grep -q 'cli session renew'" "$(calls)"
+# Old waitEnded (req=rr_1) kept, NEW request rr_2 pending on same credential: --resume MUST run for rr_2.
+PENDING_RR2='{"requestedAt":"2099-01-01T00:05:00Z","expiresAt":"2099-01-01T00:15:00Z","url":"https://vl.example.com/me/renewals/rr_2"}'
+rr_status false true "$(jq -c --argjson p "$PENDING_RR2" '.pending = $p' <<<"$RR_ON")"
+: > "$T/calls.log"; FAKE_RENEW=approve "$H" renew-remote "$SRV" --resume
+check "with waitEnded.req=rr_1 and new rr_2 pending: --resume runs for rr_2 (matches request id)" \
+  "[ \"\$(renews)\" = 1 ] && [ \"\$(result .outcome)\" = approved ]" "$(calls; cat "$R")"
+# Restore pending rr_1 + 69 waitEnded for poll tests below.
+rr_status false true "$RR_ON"; rm -f "$R"
+FAKE_RENEW=unreachable-pending "$H" renew-remote "$SRV"
 : > "$T/calls.log"; FAKE_WHOAMI=pending "$H" renewal-poll "$SRV"
-check "renewal-poll while still pending: runs whoami --json (never session renew --remote), records pollAtMs, keeps 69 explanation" \
-  "calls | grep -qx 'cli whoami --server https://vl.example.com --json' && ! calls | grep -q 'cli session renew' && jq -e '.servers[\"https://vl.example.com\"] | .result.code == 69 and (.pollAtMs | type) == \"number\" and (has(\"run\") | not)' '$R' >/dev/null" "$(calls; cat "$R")"
-# Busy lock: renewal-poll exits without calling whoami and without writing pollAtMs.
-jq 'del(.servers["https://vl.example.com"].pollAtMs)' "$R" > "$R.new" && mv "$R.new" "$R"
+check "renewal-poll while still pending: runs whoami --json (never session renew --remote), records pollStartedAtMs, keeps 69 explanation" \
+  "calls | grep -qx 'cli whoami --server https://vl.example.com --json' && ! calls | grep -q 'cli session renew' && jq -e '.servers[\"https://vl.example.com\"] | .result.code == 69 and (.pollStartedAtMs | type) == \"number\" and .pollReq == \"rr_1\" and (has(\"run\") | not)' '$R' >/dev/null" "$(calls; cat "$R")"
+# Busy lock: renewal-poll exits without calling whoami and without writing pollStartedAtMs.
+jq 'del(.servers["https://vl.example.com"].pollStartedAtMs)' "$R" > "$R.new" && mv "$R.new" "$R"
 lock_hash=$(printf '%s' "$SRV" | sha256sum | cut -c1-16)
 : > "$T/calls.log"
 (
@@ -1284,8 +1293,20 @@ lock_hash=$(printf '%s' "$SRV" | sha256sum | cut -c1-16)
   "$H" renewal-poll "$SRV"
   true
 )
-check "renewal-poll when per-server lock is busy: does not run whoami and does not write pollAtMs" \
-  "! calls | grep -q 'cli whoami' && jq -e '.servers[\"https://vl.example.com\"] | has(\"pollAtMs\") | not' '$R' >/dev/null" "$(calls; cat "$R")"
+check "renewal-poll when per-server lock is busy: does not run whoami and does not write pollStartedAtMs" \
+  "! calls | grep -q 'cli whoami' && jq -e '.servers[\"https://vl.example.com\"] | has(\"pollStartedAtMs\") | not' '$R' >/dev/null" "$(calls; cat "$R")"
+# Poll crossing the expiry boundary: started BEFORE expiresAt, returns pending AFTER expiresAt.
+# Must record START time (< exp_ms), not completion time (> exp_ms).
+exp_sec=$(($(date +%s) + 1))
+exp_iso=$(date -u -d "@$exp_sec" +%Y-%m-%dT%H:%M:%SZ)
+exp_ms=$((exp_sec * 1000))
+rr_status false true "$(jq -c --arg e "$exp_iso" '.pending = {requestedAt: "2026-12-06T00:00:00Z", expiresAt: $e, url: "https://vl.example.com/me/renewals/rr_1"}' <<<"$RR_ON")"
+jq 'del(.servers["https://vl.example.com"].pollStartedAtMs)' "$R" > "$R.new" && mv "$R.new" "$R"
+FAKE_WHOAMI_SLEEP=2 FAKE_WHOAMI=pending "$H" renewal-poll "$SRV"
+now_after_ms=$(($(date +%s) * 1000))
+poll_started_val=$(jq -r '.servers["https://vl.example.com"].pollStartedAtMs // 0' "$R")
+check "poll crossing expiry boundary stamps START time (< expiresAt), not completion time" \
+  "[ '$now_after_ms' -gt '$exp_ms' ] && [ '$poll_started_val' -gt 0 ] && [ '$poll_started_val' -lt '$exp_ms' ]" "started=$poll_started_val exp=$exp_ms after=$now_after_ms"
 # Slow 22 s whoami poll: renew-cancel stops it promptly and runs --cancel instead of timing out on the lock.
 rr_status false true "$(jq -c --argjson p "$PENDING" '.pending = $p' <<<"$RR_ON")"
 : > "$T/calls.log"
@@ -1298,6 +1319,35 @@ for _ in $(seq 1 50); do kill -0 "$slow_poll" 2>/dev/null || break; sleep 0.1; d
 wait "$slow_poll" 2>/dev/null || true
 check "slow 22s whoami poll does not block renew-cancel (stops poll child and runs --cancel promptly)" \
   "[ $cancel_rc -eq 0 ] && [ $((t1 - t0)) -lt 10 ] && ! kill -0 $slow_poll 2>/dev/null && calls | grep -qx 'cli session renew --remote --cancel --server https://vl.example.com --json' && [ \"\$(result .code)\" = 81 ] && [ \"\$(rr_field .pending)\" = null ]" "rc=$cancel_rc elapsed=$((t1 - t0))s; $(calls; cat "$R")"
+# Reverse order (ONE CLI CHILD PER SERVER): slow whoami poll running (would approve), then Disable;
+# assert the poll child exited strictly BEFORE the disable CLI started and never installed a successor.
+rr_status false true "$(jq -c --argjson p "$PENDING" '.pending = $p' <<<"$RR_ON")"
+: > "$T/calls.log"
+FAKE_WHOAMI_SLEEP=22 FAKE_WHOAMI=approve "$H" renewal-poll "$SRV" & slow_poll=$!
+wait_run poll
+for _ in $(seq 1 30); do grep -q '^whoami-started ' "$T/calls.log" && break; sleep 0.1; done
+t0=$(date +%s)
+"$H" renewal-disable "$SRV"; dis_rc=$?
+t1=$(date +%s)
+for _ in $(seq 1 50); do kill -0 "$slow_poll" 2>/dev/null || break; sleep 0.1; done
+wait "$slow_poll" 2>/dev/null || true
+exit_line=$(grep -n '^whoami-exited ' "$T/calls.log" | head -n1 | cut -d: -f1)
+dis_line=$(grep -n '^cli session remote-renewal disable ' "$T/calls.log" | head -n1 | cut -d: -f1)
+check "poll running then Disable: poll exits strictly before disable CLI starts (no successor installed)" \
+  "[ $dis_rc -eq 0 ] && [ $((t1 - t0)) -lt 10 ] && ! kill -0 $slow_poll 2>/dev/null && [ -n '$exit_line' ] && [ -n '$dis_line' ] && [ '$exit_line' -lt '$dis_line' ] && [ \"\$(jq -r '.servers[0].credentialId' '$T/status.json')\" = crd_1 ] && [ \"\$(rr_field .disabled)\" = true ]" "rc=$dis_rc elapsed=$((t1 - t0))s exit_line=$exit_line dis_line=$dis_line; $(calls)"
+# Slow poll running then manual Ask on phone: poll exits strictly before renew --remote starts.
+rr_status false true "$(jq -c --argjson p "$PENDING" '.pending = $p' <<<"$RR_ON")"
+: > "$T/calls.log"
+FAKE_WHOAMI_SLEEP=22 FAKE_WHOAMI=pending "$H" renewal-poll "$SRV" & slow_poll=$!
+wait_run poll
+for _ in $(seq 1 30); do grep -q '^whoami-started ' "$T/calls.log" && break; sleep 0.1; done
+FAKE_RENEW=approve "$H" renew-remote "$SRV"
+for _ in $(seq 1 50); do kill -0 "$slow_poll" 2>/dev/null || break; sleep 0.1; done
+wait "$slow_poll" 2>/dev/null || true
+exit_line=$(grep -n '^whoami-exited ' "$T/calls.log" | head -n1 | cut -d: -f1)
+ask_line=$(grep -n '^cli session renew --remote ' "$T/calls.log" | head -n1 | cut -d: -f1)
+check "poll running then Ask on phone: poll exits strictly before renew --remote starts" \
+  "! kill -0 $slow_poll 2>/dev/null && [ -n '$exit_line' ] && [ -n '$ask_line' ] && [ '$exit_line' -lt '$ask_line' ]" "exit_line=$exit_line ask_line=$ask_line; $(calls)"
 # Restore pending + 69 result to test approve settlement via renewal-poll.
 rr_status false true "$RR_ON"; rm -f "$R"
 FAKE_RENEW=unreachable-pending "$H" renew-remote "$SRV"
