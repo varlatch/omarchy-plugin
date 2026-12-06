@@ -65,6 +65,9 @@ BarWidget {
   // tick) re-runs once the current process exits, so the widget never sits
   // on output from a stale command.
   property bool _refreshQueued: false
+  property double _statusStartedMs: 0
+  property double _verifyStartedMs: 0
+  property double statusStartedMs: 0
   function refresh() {
     loginFile.reload()
     // A sign-in whose process died without cleaning up would otherwise
@@ -73,6 +76,7 @@ BarWidget {
     // Likewise a remote renewal step whose process is gone.
     if (renewalRunning()) Quickshell.execDetached([menuHelper, "renewal-check"])
     if (statusProc.running) { _refreshQueued = true; return }
+    _statusStartedMs = Date.now()
     statusProc.running = true
   }
 
@@ -200,15 +204,16 @@ BarWidget {
     }
     return false
   }
-  // remoteRenewal as the CLI means a missing one: not enrolled, nothing
-  // pending, recorded or being ended.
+  // remoteRenewal as the CLI means a missing one: not enrolled, not
+  // disabled, nothing pending, recorded or being ended.
   function renewalFields(r) {
     r = r && typeof r === "object" ? r : {}
     return {
       enrolled: r.enrolled === true,
+      disabled: r.disabled === true,
       pending: r.pending && typeof r.pending === "object" ? r.pending : null,
-      lastOutcome: typeof r.lastOutcome === "string" ? r.lastOutcome : null,
-      retryAfter: typeof r.retryAfter === "string" ? r.retryAfter : null,
+      lastOutcome: typeof r.lastOutcome === "string" && r.lastOutcome !== "" ? r.lastOutcome : null,
+      retryAfter: typeof r.retryAfter === "string" && r.retryAfter !== "" ? r.retryAfter : null,
       chainEndPending: r.chainEndPending === true
     }
   }
@@ -217,29 +222,72 @@ BarWidget {
   // which reads the conditions again and runs one step per server at a time.
   // At start-up (the first poll that shows a server) a waiting request is
   // seen through; otherwise once per source credential, when the session
-  // is expiring or expired less than 24 hours ago, the machine is enrolled
-  // and the CLI's journal records no answer for it. After any answer the
-  // journal has one, so nothing asks again on its own. These two maps only
-  // keep this widget from starting the helper again on every poll; they
-  // are forgotten with the widget, and the journal is the memory. A run
-  // record in renewal.json is not checked here: one left by a reboot or a
-  // killed helper would hide the start-up resume. The helper's per-server
-  // lock refuses a second run while one is live.
+  // is expiring or expired less than 24 hours ago, the machine is enrolled,
+  // remote renewal has not been turned off for this session, and the CLI's
+  // journal records no answer for it. After any answer the journal has one,
+  // so nothing asks again on its own. While a request stays pending after a
+  // --wait run ended 69/75 (or started elsewhere), `renewal-poll` runs
+  // `whoami --server <addr> --json` with bounded backoff (60s..10m) so the
+  // CLI's beforeContact/Resume settles it without ever creating a new
+  // request, including for a disabled server. These maps only throttle the
+  // running widget; they are forgotten with the widget, and the journal is
+  // the memory. The helper's per-server lock refuses a second run while one
+  // is live.
   property var _renewSeen: ({})
   property var _renewAsked: ({})
+  property var _pendingPoll: ({})
   function considerRenewals(list, now) {
     if (!remoteRenewalCapable) return
+    var live = {}
+    for (var j = 0; j < list.length; j++) live[list[j].server] = true
+    for (var k in _pendingPoll) if (!live[k]) delete _pendingPoll[k]
     for (var i = 0; i < list.length; i++) {
       var s = list[i]
       var rr = s.remoteRenewal || renewalFields(null)
+      var rec = renewalOf(s.server)
+      var renewRunning = !!(rec.run && rec.run.kind === "renew")
       if (_renewSeen[s.server] !== true) {
         _renewSeen[s.server] = true
         if (rr.pending !== null) {
+          var pkey0 = (rr.pending.url || "") + "\n" + (rr.pending.requestedAt || "") + "\n" + (rr.pending.expiresAt || "")
+          _pendingPoll[s.server] = { key: pkey0, nextAt: now + 60000, delayMs: 60000, expiredPolled: false, attempts: 0, lastFinishedMs: 0 }
           Quickshell.execDetached([menuHelper, "renew-remote", s.server, "--resume"])
           continue
         }
       }
-      if (!rr.enrolled || rr.pending !== null || rr.lastOutcome !== null || rr.chainEndPending) continue
+      if (rr.pending !== null) {
+        var pkey = (rr.pending.url || "") + "\n" + (rr.pending.requestedAt || "") + "\n" + (rr.pending.expiresAt || "")
+        var r = rec.result
+        var finishedMs = (r && (r.code === 69 || r.code === 75) && typeof r.finishedAtMs === "number" && r.finishedAtMs > 0) ? r.finishedAtMs : 0
+        var p = _pendingPoll[s.server]
+        if (!p || p.key !== pkey) {
+          var base = finishedMs > 0 ? finishedMs : now
+          p = { key: pkey, nextAt: base + 60000, delayMs: 60000, expiredPolled: false, attempts: 0, lastFinishedMs: finishedMs }
+          _pendingPoll[s.server] = p
+        } else if (finishedMs > p.lastFinishedMs) {
+          p.lastFinishedMs = finishedMs
+          p.delayMs = 60000
+          if (finishedMs + 60000 > p.nextAt) p.nextAt = finishedMs + 60000
+        }
+        if (renewRunning) {
+          p.nextAt = now + 60000
+          p.delayMs = 60000
+          continue
+        }
+        var expMs = Date.parse(rr.pending.expiresAt || "")
+        var expired = isFinite(expMs) && now >= expMs
+        if (p.expiredPolled || p.attempts >= 12) continue
+        if (now >= p.nextAt || expired) {
+          p.attempts += 1
+          if (expired) p.expiredPolled = true
+          p.delayMs = Math.min(p.delayMs * 2, 600000)
+          p.nextAt = now + p.delayMs
+          Quickshell.execDetached([menuHelper, "renewal-poll", s.server])
+        }
+        continue
+      }
+      delete _pendingPoll[s.server]
+      if (!rr.enrolled || rr.disabled || rr.lastOutcome !== null || rr.chainEndPending) continue
       var due = s.state === "warning"
       if (s.expired === true) {
         var ms = now - Date.parse(s.expiresAt)
@@ -381,7 +429,8 @@ BarWidget {
     return h > 0 ? h + "h" + (m > 0 ? " " + m + "m" : "") + " left" : m + "m left"
   }
 
-  function parse(stdout) {
+  function parse(stdout, startedMs) {
+    if (startedMs > 0 && startedMs < root.statusStartedMs) return
     var doc
     try { doc = JSON.parse(stdout) } catch (e) {
       root.sessionState = "unavailable"
@@ -413,6 +462,7 @@ BarWidget {
       }
     }
     root._notified = notified
+    root.statusStartedMs = startedMs > 0 ? startedMs : now
     root.servers = list
     root.sessionState = worst
     root.errorDetail = ""
@@ -433,6 +483,7 @@ BarWidget {
     if (verifyProc.running) return
     verifying = true
     verifyError = ""
+    _verifyStartedMs = Date.now()
     verifyProc.running = true
   }
 
@@ -447,7 +498,7 @@ BarWidget {
       if (exitCode === 0) {
         // The probe payload is a full status document whose servers carry
         // `probe` results (and freshly backfilled expiry metadata).
-        root.parse(String(verifyStdout.text || ""))
+        root.parse(String(verifyStdout.text || ""), root._verifyStartedMs)
       } else {
         root.verifyError = String(verifyStderr.text || "").trim() || "verify failed"
       }
@@ -512,7 +563,7 @@ BarWidget {
       var out = String(statusStdout.text || "")
       var err = String(statusStderr.text || "")
       if (exitCode === 0) {
-        root.parse(out)
+        root.parse(out, root._statusStartedMs)
         if (root._refreshQueued) { root._refreshQueued = false; Qt.callLater(root.refresh) }
         return
       }
