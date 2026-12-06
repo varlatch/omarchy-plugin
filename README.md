@@ -192,7 +192,8 @@ older CLI.
   that page in the browser profile chosen for the server. When the server
   or the session cannot be enrolled (a session from a token or OIDC, one an
   older CLI stored, an admin who blocked it, a server too old for it), the
-  reason shows under the switch.
+  reason shows under the switch. Once turned off for a session, it stays off
+  until you sign in again.
 - **When the session is about to expire**, or expired less than 24 hours
   ago, the widget asks once, on its own: the row says **Waiting for approval
   on another device**, with **cancel**. Approve on the request page (your

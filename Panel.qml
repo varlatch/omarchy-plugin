@@ -310,12 +310,15 @@ Panel {
   // answer's words. The helper does every step through the CLI.
   readonly property bool rrCapable: hostWidget ? hostWidget.remoteRenewalCapable : false
   readonly property bool rrCancel: rrCapable && !!hostWidget && hostWidget.cliRenewalCancel
+  readonly property double statusStartedMs: hostWidget ? hostWidget.statusStartedMs : 0
   function renewalRecord(server) { return hostWidget ? hostWidget.renewalOf(server) : ({}) }
+  function seenPendingOf(server) { return hostWidget ? hostWidget.seenPendingOf(server) : null }
   // A journal's lastOutcome in plain words: the same words the helper
   // gives an answer it saw (bin/varlatch-menu renewal_words).
   function outcomeWords(o) {
     var words = {
       approved: "Renewed from another device",
+      pending: "Still waiting for approval; the request stays open",
       denied: "Denied on the other device",
       expired: "The request expired before anyone answered",
       cancelled: "Request cancelled",
@@ -324,9 +327,10 @@ Panel {
       lapsed: "The approved session expired unused; sign in again",
       "chain-ended": "Remote renewal ended; sign in again",
       "sign-in-again": "Cannot renew remotely any more; sign in again",
-      replaced: "Approved after you signed in again; ending it"
+      replaced: "Approved after you signed in again; ending it",
+      unreachable: "Server unreachable; the request is kept"
     }
-    return words[o] || String(o)
+    return words[o] || (o ? String(o) : "")
   }
   // "14:05" today, else "Dec 7 14:05"; empty for no time.
   function clockText(iso) {
@@ -336,26 +340,114 @@ Panel {
     var hm = Qt.formatTime(d, "HH:mm")
     return d.toDateString() === new Date(nowMs).toDateString() ? hm : Qt.formatDate(d, "MMM d") + " " + hm
   }
-  // The row's last answer: the journal's lastOutcome (with the helper's
-  // words when it saw that answer for this credential), else a recent
-  // answer the journal does not keep (unreachable, a CLI failure). Nothing
-  // while a request or a confirmation waits.
-  function renewalLine(m, rec, busy) {
+  // Effective pending request for a row: fills in a null URL on 69 from the
+  // pending request remembered during --wait (seenPending or waitEnded), and
+  // keeps Waiting with its link on a stale snapshot started before a 69/75
+  // run finished; clears once a fresh status read reports pending == null
+  // (for example a denial recorded elsewhere).
+  function effectivePending(m, rec, seenPending, statusStartedMs) {
+    var rr = m.remoteRenewal
+    var credId = m.credentialId || null
+    var w = rec && rec.waitEnded && (rec.waitEnded.credentialId || null) === credId ? rec.waitEnded : null
+    var wFin = w && typeof w.finishedAtMs === "number" && w.finishedAtMs > 0 ? w.finishedAtMs : 0
+    var mem = seenPending && (seenPending.credentialId || null) === credId ? seenPending : null
+    var fallbackUrl = (w && typeof w.url === "string" && w.url !== "" ? w.url : "")
+      || (mem && typeof mem.url === "string" && mem.url !== "" ? mem.url : "")
+    var fallbackExp = (w && typeof w.expiresAt === "string" && w.expiresAt !== "" ? w.expiresAt : "")
+      || (mem && typeof mem.expiresAt === "string" && mem.expiresAt !== "" ? mem.expiresAt : "")
+    if (rr.pending !== null) {
+      if (typeof rr.pending.url === "string" && rr.pending.url !== "") return rr.pending
+      if (fallbackUrl !== "") {
+        return {
+          requestedAt: rr.pending.requestedAt || "",
+          expiresAt: rr.pending.expiresAt || fallbackExp,
+          url: fallbackUrl
+        }
+      }
+      return rr.pending
+    }
+    if (w && fallbackUrl !== "" && wFin > 0 && statusStartedMs > 0 && statusStartedMs <= wFin) {
+      return { requestedAt: "", expiresAt: fallbackExp, url: fallbackUrl }
+    }
+    return null
+  }
+  // The row's last answer: while a request is pending without an active
+  // --wait run, a recent 69/75 explanation shows under the waiting row;
+  // otherwise a newer run result wins over an older snapshot's lastOutcome,
+  // then the journal's lastOutcome, else a recent answer the journal does
+  // not keep. A 69/75 explanation tied to a pending request is pruned only
+  // once a status read started after that run finished sees pending cleared.
+  // Nothing while a --wait run or a confirmation is active.
+  function renewalLine(m, rec, busy, statusStartedMs) {
     if (busy) return ""
     var rr = m.remoteRenewal
-    var r = rec.result && rec.result.credentialId === (m.credentialId || null) ? rec.result : null
+    var credId = m.credentialId || null
+    var r = rec.result && rec.result.credentialId === credId ? rec.result : null
     var mine = r && (r.kind === "renew" || r.kind === "cancel")
-    if (rr.lastOutcome !== null)
-      return mine && r.outcome === rr.lastOutcome && r.text ? String(r.text) : outcomeWords(rr.lastOutcome)
-    if (mine && r.outcome !== "approved" && nowMs / 1000 - r.at < 3600) return String(r.text || "")
+    var w = rec.waitEnded && (rec.waitEnded.credentialId || null) === credId ? rec.waitEnded : null
+    var explain = w || (mine && (r.code === 69 || r.code === 75 || r.outcome === "unreachable" || r.outcome === "pending") ? r : null)
+    var explainAt = explain && typeof explain.at === "number" ? explain.at
+      : (explain && typeof explain.finishedAtMs === "number" ? explain.finishedAtMs / 1000 : 0)
+    var explainRecent = !!(explain && (explainAt === 0 || nowMs / 1000 - explainAt < 3600))
+    var explainFinMs = explain && typeof explain.finishedAtMs === "number" && explain.finishedAtMs > 0
+      ? explain.finishedAtMs : (explainAt > 0 ? explainAt * 1000 : 0)
+    var recent = mine && nowMs / 1000 - r.at < 3600
+    var finishedMs = recent ? (typeof r.finishedAtMs === "number" && r.finishedAtMs > 0
+      ? r.finishedAtMs : (typeof r.at === "number" ? r.at * 1000 : 0)) : 0
+    if (rr.pending !== null) {
+      var pendUrl = typeof rr.pending.url === "string" ? rr.pending.url : ""
+      var pendMatch = pendUrl.match(/\/me\/renewals\/([^/?#]+)/)
+      var pendReq = pendMatch && pendMatch[1] ? pendMatch[1] : ""
+      var expReq = explain && typeof explain.req === "string" ? explain.req : ""
+      if (explainRecent && (pendReq === "" || expReq === "" || expReq === pendReq)) {
+        return String(explain.text || "") || outcomeWords(explain.outcome)
+      }
+      return ""
+    }
+    // A newer 69/75 or run result wins over a status snapshot started before it finished.
+    if (explainRecent && explainFinMs > 0 && statusStartedMs > 0 && statusStartedMs <= explainFinMs) {
+      return String(explain.text || "") || outcomeWords(explain.outcome)
+    }
+    if (recent && r.outcome !== "approved" && r.outcome !== "none"
+        && finishedMs > 0 && statusStartedMs > 0 && statusStartedMs <= finishedMs) {
+      return String(r.text || "") || outcomeWords(r.outcome)
+    }
+    if (rr.lastOutcome !== null) {
+      if (mine && r.outcome === rr.lastOutcome && r.text) return String(r.text)
+      if (rr.lastOutcome === "refused" && rr.disabled) return "Turned off for this session. Sign in again to turn it on."
+      return outcomeWords(rr.lastOutcome)
+    }
+    if (recent && r.outcome !== "approved" && r.outcome !== "none") {
+      var pendingExplain = r.code === 75 || r.outcome === "pending"
+        || ((r.code === 69 || r.outcome === "unreachable") && r.hadPending === true)
+      if (pendingExplain && statusStartedMs > finishedMs) return ""
+      return String(r.text || "") || outcomeWords(r.outcome)
+    }
     return ""
   }
-  // A recent failed on/off, in plain words.
+  // A recent failed on/off (tied to this credential), or the disabled note.
   function switchLine(m, rec) {
+    if (m.remoteRenewal && m.remoteRenewal.disabled === true)
+      return "Turned off for this session. Sign in again to turn it on."
     var r = rec.result
     if (!r || (r.kind !== "enable" && r.kind !== "disable") || r.credentialId !== (m.credentialId || null)) return ""
     if (r.code === 0 || nowMs / 1000 - r.at >= 3600) return ""
     return String(r.text || "")
+  }
+  function canAskRemote(m, waiting, confirming) {
+    var rr = m && m.remoteRenewal
+    return !!(rr && rr.enrolled && !rr.disabled && !waiting && !confirming && !rr.chainEndPending
+      && (rr.lastOutcome !== null || m.expired === true || m.state === "warning"))
+  }
+  function switchRowVisible(m) {
+    return !!(m && (m.expired !== true || (m.remoteRenewal && m.remoteRenewal.disabled === true)))
+  }
+  function switchEnabled(m) {
+    return !(m && m.remoteRenewal && m.remoteRenewal.disabled === true)
+  }
+  function switchOn(m, confirming) {
+    var rr = m && m.remoteRenewal
+    return !!(rr && !rr.disabled && (confirming || rr.enrolled))
   }
 
   // Browser sign-in closes the panel. The panel is a full-screen overlay
@@ -1267,17 +1359,17 @@ Panel {
             Column {
               id: rrBlock
               readonly property var m: sessionRow.modelData
-              readonly property var rr: m.remoteRenewal || ({ enrolled: false, pending: null, lastOutcome: null, retryAfter: null, chainEndPending: false })
+              readonly property var rr: m.remoteRenewal || ({ enrolled: false, disabled: false, pending: null, lastOutcome: null, retryAfter: null, chainEndPending: false })
               readonly property var rec: root.renewalRecord(m.server)
               readonly property var run: rec.run || null
-              readonly property bool confirming: !!run && run.kind === "enable"
-              readonly property bool waiting: !confirming && (rr.pending !== null || (!!run && run.kind === "renew"))
+              readonly property var effPending: root.effectivePending(m, rec, root.seenPendingOf(m.server), root.statusStartedMs)
+              readonly property bool confirming: !rr.disabled && !!run && run.kind === "enable"
+              readonly property bool waiting: !confirming && (effPending !== null || (!!run && run.kind === "renew"))
               readonly property bool running: !!run && run.kind === "renew"
-              readonly property string line: root.renewalLine(m, rec, waiting || confirming)
+              readonly property string line: root.renewalLine(m, rec, running || confirming, root.statusStartedMs)
               readonly property string retryAfter: rr.retryAfter || ""
               readonly property bool later: isFinite(Date.parse(retryAfter)) && Date.parse(retryAfter) > root.nowMs
-              readonly property bool canAsk: rr.enrolled && !waiting && !confirming && !rr.chainEndPending
-                && (rr.lastOutcome !== null || m.expired === true || m.state === "warning")
+              readonly property bool canAsk: root.canAskRemote(m, waiting, confirming)
               visible: root.rrCapable && (waiting || confirming || rr.chainEndPending || line !== "" || canAsk)
               width: parent.width
               leftPadding: Style.space(18)
@@ -1304,7 +1396,7 @@ Panel {
               }
               Text {
                 readonly property string until: rrBlock.confirming ? (rrBlock.run.expiresAt || "")
-                  : (rrBlock.rr.pending ? rrBlock.rr.pending.expiresAt || "" : "")
+                  : (rrBlock.effPending ? rrBlock.effPending.expiresAt || "" : "")
                 visible: (rrBlock.waiting || rrBlock.confirming) && root.clockText(until) !== ""
                 width: parent.width - parent.leftPadding
                 textFormat: Text.PlainText
@@ -1351,10 +1443,10 @@ Panel {
                   onClicked: root.act(["renewal-stop", rrBlock.m.server])
                 }
                 // The request waits, but nothing here waits for it (the
-                // wait ran out): wait again.
+                // wait ran out): wait again (unless turned off for this session).
                 Chip {
                   label: "keep waiting"
-                  visible: rrBlock.waiting && !rrBlock.running
+                  visible: rrBlock.waiting && !rrBlock.running && !rrBlock.rr.disabled
                   onClicked: root.act(["renew-remote", rrBlock.m.server])
                 }
                 Chip {
@@ -1417,14 +1509,17 @@ Panel {
 
             // Remote renewal on or off for this session (ADR-0074). Turning
             // it on shows the page to confirm on, above; turning it off
-            // while that waits stops waiting.
+            // while that waits stops waiting. Once turned off for a session,
+            // it stays off until the person signs in again.
             Item {
               id: rrSwitchRow
               readonly property var m: sessionRow.modelData
               readonly property var rec: root.renewalRecord(m.server)
-              readonly property bool confirming: !!rec.run && rec.run.kind === "enable"
+              readonly property bool disabled: !root.switchEnabled(m)
+              readonly property bool confirming: !disabled && !!rec.run && rec.run.kind === "enable"
+              readonly property bool on: root.switchOn(m, false)
               readonly property string note: root.switchLine(m, rec)
-              visible: sessionRow.expanded && root.rrCapable && m.expired !== true
+              visible: sessionRow.expanded && root.rrCapable && root.switchRowVisible(m)
               width: parent.width
               height: visible ? rrSwitchColumn.implicitHeight : 0
               Column {
@@ -1442,7 +1537,7 @@ Panel {
                     anchors.verticalCenter: parent.verticalCenter
                     elide: Text.ElideRight
                     textFormat: Text.PlainText
-                    text: "Remote renewal: " + (rrSwitchRow.confirming ? "confirming" : rrSwitchRow.m.remoteRenewal && rrSwitchRow.m.remoteRenewal.enrolled ? "on" : "off")
+                    text: "Remote renewal: " + (rrSwitchRow.confirming ? "confirming" : rrSwitchRow.on ? "on" : "off")
                     color: root.fg
                     font.family: root.fontFamily
                     font.pixelSize: Style.font.caption
@@ -1452,26 +1547,45 @@ Panel {
                     anchors.right: parent.right
                     anchors.verticalCenter: parent.verticalCenter
                     trackHeight: Style.space(16)
-                    checked: rrSwitchRow.confirming || (!!rrSwitchRow.m.remoteRenewal && rrSwitchRow.m.remoteRenewal.enrolled)
+                    enabled: !rrSwitchRow.disabled
+                    opacity: enabled ? 1 : 0.45
+                    checked: root.switchOn(rrSwitchRow.m, rrSwitchRow.confirming)
                     foreground: root.fg
                     onToggled: {
+                      if (rrSwitchRow.disabled) return
                       var server = rrSwitchRow.m.server
                       if (rrSwitchRow.confirming) root.act(["renewal-stop", server])
-                      else if (rrSwitchRow.m.remoteRenewal && rrSwitchRow.m.remoteRenewal.enrolled) root.act(["renewal-disable", server])
+                      else if (rrSwitchRow.on) root.act(["renewal-disable", server])
                       else root.act(["renewal-enable", server])
                     }
                   }
                 }
-                Text {
+                Item {
                   visible: rrSwitchRow.note !== ""
                   width: parent.width
-                  leftPadding: Style.space(18)
-                  wrapMode: Text.WordWrap
-                  textFormat: Text.PlainText
-                  text: rrSwitchRow.note
-                  color: root.amber
-                  font.family: root.fontFamily
-                  font.pixelSize: Style.font.caption
+                  height: Math.max(rrSwitchNote.implicitHeight, rrRenewChip.visible ? rrRenewChip.implicitHeight : 0)
+                  Text {
+                    id: rrSwitchNote
+                    anchors.left: parent.left
+                    anchors.leftMargin: Style.space(18)
+                    anchors.right: rrRenewChip.visible ? rrRenewChip.left : parent.right
+                    anchors.rightMargin: rrRenewChip.visible ? Style.space(8) : 0
+                    anchors.verticalCenter: parent.verticalCenter
+                    wrapMode: Text.WordWrap
+                    textFormat: Text.PlainText
+                    text: rrSwitchRow.note
+                    color: rrSwitchRow.disabled ? root.dim : root.amber
+                    font.family: root.fontFamily
+                    font.pixelSize: Style.font.caption
+                  }
+                  Chip {
+                    id: rrRenewChip
+                    anchors.right: parent.right
+                    anchors.verticalCenter: parent.verticalCenter
+                    visible: rrSwitchRow.disabled && root.pendingLogin === null
+                    label: rrSwitchRow.m.expired === true ? "log in" : "renew"
+                    onClicked: root.startBrowserLogin(rrSwitchRow.m.server)
+                  }
                 }
               }
             }

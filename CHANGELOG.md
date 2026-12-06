@@ -2,6 +2,25 @@
 
 ## Unreleased
 
+- **Remote renewal turned off stays off for the session.** When `varlatch
+  status --json` reports `remoteRenewal.disabled` (or the CLI refuses with
+  rule `disabled`), the switch stays off with the note "Turned off for this
+  session. Sign in again to turn it on." next to **renew** / **log in**,
+  automatic requests do not run, and **ask on phone** is hidden. A request
+  that was already waiting still shows until it settles.
+- **Waiting remote renewal requests settle after 69 or 75.** If a `--wait`
+  run ends unreachable (69) or still pending (75), the row keeps its request
+  page link and **cancel**, and the widget polls `varlatch whoami --server
+  <addr> --json` with bounded backoff (stopping once the request clears,
+  expires, or the server is removed, including for a disabled server) so the
+  CLI settles the request without creating a new one. Stale 69/75 notes are
+  pruned only by a status read started after that run finished.
+- **Remote renewal `--cancel` and empty-outcome handling.** Cancelling when
+  no request is waiting (`outcome: "none"`, exit 0) clears any waiting row
+  quietly instead of showing an error; `denied` (77) and `expired` (80) from
+  `--cancel` are handled like the same outcomes of a run. An empty or
+  missing `outcome` / `status` in CLI JSON falls back to the exit code's
+  wording, then the stderr summary line.
 - **Edge profile pictures.** A signed-in Edge profile now shows its account
   picture instead of a letter, with a Varlatch CLI that gives it (Edge names
   the picture `Edge Profile Picture.png`).

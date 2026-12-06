@@ -44,8 +44,12 @@ rr_set() {
 }
 # One --json document, as `session renew --remote` prints it.
 renew_doc() { # <outcome> <url> <rule> <retryAfter> <message>
-  jq -n --arg s "$server" --arg o "$1" --arg u "$2" --arg r "$3" --arg ra "$4" --arg m "$5" \
-    '{version: 1, server: $s, outcome: $o, requestId: (if $u == "" then null else "rr_1" end), url: (if $u == "" then null else $u end),
+  local rid=""
+  if [ -n "$2" ]; then
+    rid=${2##*/me/renewals/}; rid=${rid%%\?*}; rid=${rid%%#*}
+  fi
+  jq -n --arg s "$server" --arg o "$1" --arg u "$2" --arg rid "$rid" --arg r "$3" --arg ra "$4" --arg m "$5" \
+    '{version: 1, server: $s, outcome: $o, requestId: (if $u == "" then null else $rid end), url: (if $u == "" then null else $u end),
       expiresAt: null, credentialExpiresAt: null, rule: (if $r == "" then null else $r end),
       retryAfter: (if $ra == "" then null else $ra end), message: $m}'
 }
@@ -171,10 +175,31 @@ case "${1:-}" in
       esac
       shift
     done
-    page="$server/me/renewals/rr_1"
+    existing_page=$(rr_get "$server" 'if (.pending.url | type) == "string" and .pending.url != "" then .pending.url else empty end' 2>/dev/null || true)
+    page="${existing_page:-$server/me/renewals/rr_1}"
     case "$sub" in
       renew)
         if $cancel; then
+          case "${FAKE_CANCEL:-}" in
+            denied)
+              rr_set "$server" '.pending = null | .lastOutcome = "denied"'
+              renew_doc denied "$page" "" "" "The renewal request was denied."; exit 77 ;;
+            expired)
+              rr_set "$server" '.pending = null | .lastOutcome = "expired"'
+              renew_doc expired "$page" "" "" "The renewal request expired before anyone answered it."; exit 80 ;;
+            approved)
+              jq --arg s "$server" '(.servers[]? | select(.server == $s)) |= (.credentialId = "crd_2" | .expired = false | .expiring = false | .remoteRenewal = ((.remoteRenewal // {}) | .pending = null | .lastOutcome = "approved"))' \
+                "$HOME/status.json" > "$HOME/status.json.new" && mv "$HOME/status.json.new" "$HOME/status.json"
+              renew_doc approved "$page" "" "" "Renewed session stored."; exit 0 ;;
+            cancelled-disabled)
+              rr_set "$server" '.pending = null | .disabled = true | .lastOutcome = "cancelled"'
+              renew_doc cancelled "$page" disabled "" "The renewal request was cancelled."; exit 81 ;;
+            empty-77)
+              rr_set "$server" '.pending = null | .lastOutcome = "denied"'
+              printf '{"version":1,"server":"%s","outcome":""}\n' "$server"; exit 77 ;;
+            unreachable-pending)
+              renew_doc unreachable "" "" "" "The server cannot be reached; the request is kept."; exit 69 ;;
+          esac
           if [ "$(rr_get "$server" '.pending != null')" = true ]; then
             rr_set "$server" '.pending = null | .lastOutcome = "cancelled"'
             renew_doc cancelled "$page" "" "" "The renewal request was cancelled."; exit 81
@@ -182,13 +207,19 @@ case "${1:-}" in
           # As from varlatch#559: nothing to cancel is exit 0, outcome none.
           renew_doc none "" "" "" "No remote renewal request is outstanding: nothing to cancel."; exit 0
         fi
+        trap 'echo "renew-exited $server $$" >> "$HOME/calls.log"' EXIT
+        trap 'exit 143' TERM INT HUP
         outcome=${FAKE_RENEW:-approve}
-        [ "$outcome" = refuse-cooldown ] || [ "$outcome" = hang ] || [ "$outcome" = unreachable ] || [ "$outcome" = crash ] \
-          || [ "$outcome" = not-enrolled ] || rr_set "$server" ".pending = {requestedAt: \"2099-01-01T00:00:00Z\", expiresAt: \"2099-01-01T00:10:00Z\", url: \"$page\"}"
+        [ "$outcome" = refuse-cooldown ] || [ "$outcome" = refuse-disabled ] || [ "$outcome" = hang ] || [ "$outcome" = unreachable ] \
+          || [ "$outcome" = unreachable-null-url ] \
+          || [ "$outcome" = crash ] || [ "$outcome" = not-enrolled ] || [ "$outcome" = empty-77 ] || [ "$outcome" = missing-79 ] || [ "$outcome" = empty-unknown ] \
+          || rr_set "$server" "if .pending == null then .pending = {requestedAt: \"2099-01-01T00:00:00Z\", expiresAt: \"2099-01-01T00:10:00Z\", url: \"$page\"} else . end"
         echo "renew-started $server" >> "$HOME/calls.log"
         sleep "${FAKE_RENEW_SLEEP:-0}"
         case "$outcome" in
-          approve) rr_set "$server" '.pending = null | .lastOutcome = "approved"'
+          approve)
+            echo "renew-settled $server ${page##*/me/renewals/} approved" >> "$HOME/calls.log"
+            rr_set "$server" '.pending = null | .lastOutcome = "approved"'
             renew_doc approved "$page" "" "" "Renewed session stored."; exit 0 ;;
           deny) rr_set "$server" '.pending = null | .lastOutcome = "denied"'
             renew_doc denied "$page" "" "" "The renewal request was denied."; exit 77 ;;
@@ -196,8 +227,12 @@ case "${1:-}" in
             renew_doc expired "$page" "" "" "The renewal request expired before anyone answered it."; exit 80 ;;
           cancelled) rr_set "$server" '.pending = null | .lastOutcome = "cancelled"'
             renew_doc cancelled "$page" "" "" "The renewal request was cancelled."; exit 81 ;;
+          cancelled-disabled) rr_set "$server" '.pending = null | .disabled = true | .lastOutcome = "cancelled"'
+            renew_doc cancelled "$page" disabled "" "The renewal request was cancelled."; exit 81 ;;
           refuse-blocked) rr_set "$server" '.pending = null | .lastOutcome = "refused"'
             renew_doc refused "" blocked "" "The server refused the renewal request (blocked)."; exit 79 ;;
+          refuse-disabled) rr_set "$server" '.disabled = true | .lastOutcome = "refused"'
+            renew_doc refused "" disabled "" "Remote renewal was turned off for this session; sign in again, then turn it on."; exit 79 ;;
           refuse-cooldown) rr_set "$server" '.lastOutcome = "refused" | .retryAfter = "2099-01-01T01:00:00Z"'
             renew_doc refused "" cooldown "2099-01-01T01:00:00Z" "The server refused the renewal request (cooldown)."; exit 79 ;;
           lapsed) rr_set "$server" '.pending = null | .lastOutcome = "lapsed"'
@@ -207,6 +242,14 @@ case "${1:-}" in
           not-enrolled) renew_doc not-enrolled "" "" "" "This machine is not enrolled for remote renewal."; exit 79 ;;
           pending) renew_doc pending "$page" "" "" "The renewal request is still waiting for approval."; exit 75 ;;
           unreachable) renew_doc unreachable "" "" "" "The server cannot be reached; the request is kept."; exit 69 ;;
+          unreachable-pending) renew_doc unreachable "$page" "" "" "The server cannot be reached; the request is kept."; exit 69 ;;
+          unreachable-null-url)
+            rr_set "$server" '.pending = {requestedAt: "2099-01-01T00:00:00Z", expiresAt: "2099-01-01T00:10:00Z", url: null}'
+            renew_doc unreachable "" "" "" "The server cannot be reached; the request is kept."; exit 69 ;;
+          empty-77) printf '{"version":1,"server":"%s","outcome":""}\n' "$server"; exit 77 ;;
+          missing-79) printf '{"version":1,"server":"%s","rule":"blocked"}\n' "$server"; exit 79 ;;
+          empty-unknown) printf '{"version":1,"server":"%s","outcome":""}\n' "$server"
+            echo "varlatch: unexpected journal error" >&2; exit 3 ;;
           crash) echo "varlatch: the remote renewal journal could not be read (permission denied)" >&2
             echo "  at line 1" >&2; exit 3 ;;
           hang) rr_set "$server" ".pending = {requestedAt: \"2099-01-01T00:00:00Z\", expiresAt: \"2099-01-01T00:10:00Z\", url: \"$page\"}"
@@ -215,12 +258,18 @@ case "${1:-}" in
       rr-enable)
         confirm="$server/me/renewal-enrollments/re_1"
         if $nowait; then
-          case "${FAKE_ENABLE:-pending}" in
+          en=${FAKE_ENABLE:-}
+          [ -n "$en" ] || { [ "$(rr_get "$server" '.disabled == true')" = true ] && en=disabled || en=pending; }
+          case "$en" in
             pending) enroll_doc pending "$confirm" "" "Confirm remote renewal for this machine with a passkey."; exit 0 ;;
             confirmed) rr_set "$server" '.enrolled = true'; enroll_doc confirmed "" "" "Remote renewal is on."; exit 0 ;;
             already-enrolled) enroll_doc already-enrolled "" "" "this machine is already enrolled"; exit 0 ;;
+            disabled) enroll_doc refused "" disabled "Remote renewal was turned off for this session; sign in again, then turn it on."; exit 79 ;;
+            empty-79) printf '{"version":1,"server":"%s","status":""}\n' "$server"; exit 79 ;;
+            missing-3) printf '{"version":1,"server":"%s"}\n' "$server"
+              echo "varlatch: enroll disk error" >&2; exit 3 ;;
             token-entry | oidc-entry | no-sign-in-method | chain-end-pending)
-              enroll_doc "$FAKE_ENABLE" "" "" "refused before sending"; exit 79 ;;
+              enroll_doc "$en" "" "" "refused before sending"; exit 79 ;;
             blocked) enroll_doc refused "" blocked "The server refused to enroll this machine (blocked)."; exit 79 ;;
             too-old) enroll_doc refused "" "" "The server refused to enroll this machine (the server names no installation id (GET /v1/meta): it is too old for remote renewal)."; exit 79 ;;
           esac
@@ -233,7 +282,12 @@ case "${1:-}" in
           hang) sleep 60; exit 0 ;;
         esac ;;
       rr-disable)
-        rr_set "$server" '.enrolled = false'
+        if [ -n "${FAKE_DISABLE_FAIL:-}" ]; then
+          echo "$server cannot be reached (timeout); remote renewal is unchanged." >&2
+          exit "$FAKE_DISABLE_FAIL"
+        fi
+        # As from varlatch#561: enrolled stays true; disabled becomes true.
+        rr_set "$server" '.disabled = true'
         echo "Remote renewal is off for this machine's session on $server; pending requests are closed."; exit 0 ;;
       cleanup)
         if [ -n "${FAKE_CLEANUP_LEFT:-}" ]; then
@@ -245,6 +299,36 @@ case "${1:-}" in
         exit 0 ;;
     esac
     exit 64 ;;
+  whoami)
+    shift; server=""
+    while [ $# -gt 0 ]; do
+      case "$1" in --server) server=$2; shift ;; --json) ;; *) exit 64 ;; esac
+      shift
+    done
+    trap 'echo "whoami-exited $server" >> "$HOME/calls.log"' EXIT
+    trap 'exit 143' TERM INT HUP
+    echo "whoami-started $server" >> "$HOME/calls.log"
+    sleep "${FAKE_WHOAMI_SLEEP:-0}"
+    # Simulates the CLI's beforeContact(server) settling an outstanding request.
+    case "${FAKE_WHOAMI:-pending}" in
+      approve)
+        jq --arg s "$server" '(.servers[]? | select(.server == $s)) |= (.credentialId = "crd_2" | .expired = false | .expiring = false | .remoteRenewal = ((.remoteRenewal // {}) | .pending = null | .lastOutcome = null))' \
+          "$HOME/status.json" > "$HOME/status.json.new" && mv "$HOME/status.json.new" "$HOME/status.json"
+        printf '{"version":1,"server":"%s"}\n' "$server"; exit 0 ;;
+      deny)
+        rr_set "$server" '.pending = null | .lastOutcome = "denied"'
+        printf '{"version":1,"server":"%s"}\n' "$server"; exit 0 ;;
+      expire)
+        rr_set "$server" '.pending = null | .lastOutcome = "expired"'
+        printf '{"version":1,"server":"%s"}\n' "$server"; exit 0 ;;
+      cancelled-disabled)
+        rr_set "$server" '.pending = null | .disabled = true | .lastOutcome = "cancelled"'
+        printf '{"version":1,"server":"%s"}\n' "$server"; exit 0 ;;
+      unreachable)
+        echo "varlatch whoami: cannot reach $server" >&2; exit 69 ;;
+      pending)
+        printf '{"version":1,"server":"%s"}\n' "$server"; exit 0 ;;
+    esac ;;
   logout) echo "Logged out."; exit 0 ;;
   login) ;;
   *) exit 64 ;;
