@@ -23,16 +23,17 @@ function check(label, ok, detail) {
   else { failed++; console.log("FAIL  " + label + (detail ? ": " + detail : "")); }
 }
 
-// ---- BarWidget.qml: considerRenewals, renewalFields, renewalOf.
+// ---- BarWidget.qml: considerRenewals, renewalFields, renewalOf, mergeProbeResults.
 function widget(capable, info) {
   const calls = [];
   const ctx = {
     remoteRenewalCapable: capable, menuHelper: "H", renewalInfo: info || null,
-    _renewSeen: {}, _renewAsked: {}, _pendingPoll: {}, calls,
+    statusStartedMs: 0,
+    _renewSeen: {}, _renewAsked: {}, _pendingPoll: {}, _seenPending: {}, calls,
     Quickshell: { execDetached: (argv) => calls.push(argv.slice(1).join(" ")) },
   };
   vm.createContext(ctx);
-  vm.runInContext(["renewalFields", "renewalOf", "considerRenewals"].map((n) => fn("BarWidget.qml", n)).join("\n"), ctx);
+  vm.runInContext(["renewalFields", "renewalOf", "requestIdOf", "waitEndedOf", "actionInFlight", "seenPendingOf", "considerRenewals", "mergeProbeResults"].map((n) => fn("BarWidget.qml", n)).join("\n"), ctx);
   return ctx;
 }
 const NOW = Date.parse("2026-12-06T12:00:00Z");
@@ -117,19 +118,50 @@ check("at +180s (120s gap): second renewal-poll", w.calls.length === 2 && w.call
 w.considerRenewals([server({ state: "ok", credentialId: "crd_2" }, { enrolled: true, pending: null })], NOW + 600000);
 check("when pending clears: stops polling", w.calls.length === 2 && !w._pendingPoll["https://vl.example.com"], w.calls.join("; "));
 
-// Request expires -> one final settle poll, then stops completely.
+// Start-up with disabled server + pending: routes through renewal-poll (whoami), never --resume.
 w = widget(true);
+w.considerRenewals([server({ state: "warning" }, { enrolled: true, disabled: true, pending: PENDING })], NOW);
+check("start-up on disabled server with pending: dispatches renewal-poll, never --resume",
+  w.calls.length === 1 && w.calls[0] === "renewal-poll https://vl.example.com", w.calls.join("; "));
+
+// Start-up with previous 69/75 result + pending: routes through renewal-poll, never --resume.
+w = widget(true, { servers: { "https://vl.example.com": { result: { kind: "renew", outcome: "unreachable", code: 69, credentialId: "crd_1", at: (NOW - 90000) / 1000, finishedAtMs: NOW - 90000, hadPending: true } } } });
+w.considerRenewals([server({ state: "warning" }, { enrolled: true, pending: PENDING })], NOW);
+check("start-up after previous 69/75 with pending: dispatches renewal-poll, never --resume",
+  w.calls.length === 1 && w.calls[0] === "renewal-poll https://vl.example.com", w.calls.join("; "));
+
+// Request expires -> counted done only once helper records pollAtMs >= expiresAt;
+// bounded retries with backoff when lock was busy.
+const W69 = { req: "rr_1", url: PENDING.url, expiresAt: PENDING.expiresAt, code: 69, outcome: "unreachable", text: "Server unreachable; the request is kept", credentialId: "crd_1", at: NOW / 1000, finishedAtMs: NOW };
+w = widget(true, { servers: { "https://vl.example.com": { waitEnded: W69 } } });
 w._renewSeen["https://vl.example.com"] = true;
-w.considerRenewals(pendingRow, NOW + 60000);
-w.considerRenewals(pendingRow, Date.parse(PENDING.expiresAt) + 1000);
-const beforeStop = w.calls.length;
-w.considerRenewals(pendingRow, Date.parse(PENDING.expiresAt) + 600000);
-w.considerRenewals(pendingRow, Date.parse(PENDING.expiresAt) + 1200000);
-check("past request expiry: one final settle poll, then stops",
-  beforeStop >= 1 && w.calls.length === beforeStop, "calls=" + w.calls.length + " before=" + beforeStop);
+const expMs = Date.parse(PENDING.expiresAt);
+w.considerRenewals(pendingRow, expMs + 1000);
+check("past request expiry: dispatches final settle poll",
+  w.calls.length === 1 && w.calls[0] === "renewal-poll https://vl.example.com", w.calls.join("; "));
+// Helper lock was busy (pollAtMs not updated): retries after backoff, capped at 3.
+w.considerRenewals(pendingRow, expMs + 30000);
+check("expiry busy retry waits for backoff", w.calls.length === 1, w.calls.join("; "));
+w.considerRenewals(pendingRow, expMs + 61000);
+check("expiry busy retry #2 fires after 60s when pollAtMs not written", w.calls.length === 2, w.calls.join("; "));
+w.considerRenewals(pendingRow, expMs + 181000);
+check("expiry busy retry #3 fires after 120s", w.calls.length === 3, w.calls.join("; "));
+w.considerRenewals(pendingRow, expMs + 600000);
+w.considerRenewals(pendingRow, expMs + 1200000);
+check("expiry busy retries are bounded (stops after 3)", w.calls.length === 3, w.calls.join("; "));
+
+// Once helper took the lock and recorded pollAtMs >= expiresAt: stops immediately.
+w = widget(true, { servers: { "https://vl.example.com": { waitEnded: W69 } } });
+w._renewSeen["https://vl.example.com"] = true;
+w.considerRenewals(pendingRow, expMs + 1000);
+w.renewalInfo = { servers: { "https://vl.example.com": { waitEnded: W69, pollAtMs: expMs + 1500 } } };
+w.considerRenewals(pendingRow, expMs + 120000);
+w.considerRenewals(pendingRow, expMs + 600000);
+check("past request expiry with pollAtMs >= expiresAt: stops immediately after 1 attempt",
+  w.calls.length === 1, w.calls.join("; "));
 
 // Server removed -> stops polling and drops poll state.
-w = widget(true);
+w = widget(true, { servers: { "https://vl.example.com": { waitEnded: W69 } } });
 w._renewSeen["https://vl.example.com"] = true;
 w.considerRenewals(pendingRow, NOW);
 w.considerRenewals([], NOW + 120000);
@@ -144,17 +176,96 @@ w.considerRenewals(disabledPending, NOW + 60000);
 check("disabled server with pending: runs renewal-poll so it settles",
   w.calls.length === 1 && w.calls[0] === "renewal-poll https://vl.example.com", w.calls.join("; "));
 
-// Active --wait run: does not run renewal-poll alongside it.
-w = widget(true, { servers: { "https://vl.example.com": { run: { kind: "renew", pid: 42 } } } });
+// Active --wait, poll, or disable/cancel action: tick SKIPS without tearing down schedule.
+w = widget(true, { servers: { "https://vl.example.com": { waitEnded: W69, run: { kind: "renew", pid: 42 } } } });
 w._renewSeen["https://vl.example.com"] = true;
 w.considerRenewals(pendingRow, NOW);
 w.considerRenewals(pendingRow, NOW + 120000);
 check("while --wait is active: no renewal-poll", w.calls.length === 0, w.calls.join("; "));
+w = widget(true, { servers: { "https://vl.example.com": { waitEnded: W69, run: { kind: "poll", pid: 43 } } } });
+w._renewSeen["https://vl.example.com"] = true;
+w.considerRenewals(pendingRow, NOW);
+w.considerRenewals(pendingRow, NOW + 120000);
+check("while a poll is active: no second renewal-poll", w.calls.length === 0, w.calls.join("; "));
+
+// Design rule tests:
+// 1. Stale delayed status read (pending: null, started BEFORE waitEnded) does NOT tear down schedule;
+//    next fresh read with pending set fires renewal-poll (whoami).
+w = widget(true, { servers: { "https://vl.example.com": { waitEnded: W69 } } });
+w._renewSeen["https://vl.example.com"] = true;
+w.considerRenewals(pendingRow, NOW + 1000, NOW + 500);
+// Stale delayed status read (started at NOW - 500 < W69.finishedAtMs) arrives with pending: null.
+w.considerRenewals([server({ state: "warning" }, { enrolled: true, pending: null })], NOW + 30000, NOW - 500);
+check("stale delayed status read does NOT tear down the schedule", !!w._pendingPoll["https://vl.example.com"] && w.calls.length === 0, JSON.stringify(w._pendingPoll));
+// Next fresh read at NOW + 60000 fires renewal-poll.
+w.considerRenewals(pendingRow, NOW + 60000, NOW + 60000);
+check("after stale delayed read, fresh read still dispatches renewal-poll",
+  w.calls.length === 1 && w.calls[0] === "renewal-poll https://vl.example.com", w.calls.join("; "));
+
+// 2. Cancel returning 69 with request still pending, then level-triggered resume settles it;
+//    new request id resets the schedule.
+w = widget(true, { servers: { "https://vl.example.com": { busy: { kind: "cancel", pid: 99 }, waitEnded: W69 } } });
+w._renewSeen["https://vl.example.com"] = true;
+w.considerRenewals(pendingRow, NOW + 60000, NOW + 60000);
+check("while Cancel runs: tick skips without tearing down schedule", w.calls.length === 0 && !!w._pendingPoll["https://vl.example.com"]);
+const cancel69 = Object.assign({}, W69, { finishedAtMs: NOW + 61000 });
+w.renewalInfo = { servers: { "https://vl.example.com": { waitEnded: cancel69, result: { kind: "cancel", code: 69, outcome: "unreachable", credentialId: "crd_1", at: (NOW + 61000) / 1000, finishedAtMs: NOW + 61000 } } } };
+w.considerRenewals(pendingRow, NOW + 121000, NOW + 121000);
+check("after Cancel returns 69 with pending kept: level-triggered resume fires renewal-poll",
+  w.calls.length === 1 && w.calls[0] === "renewal-poll https://vl.example.com", w.calls.join("; "));
+const PENDING2 = { requestedAt: "2026-12-06T12:05:00Z", expiresAt: "2026-12-06T12:15:00Z", url: "https://vl.example.com/me/renewals/rr_2" };
+w.renewalInfo = { servers: { "https://vl.example.com": { waitEnded: Object.assign({}, W69, { req: "rr_2", url: PENDING2.url, finishedAtMs: NOW + 122000 }) } } };
+w.considerRenewals([server({ state: "warning" }, { enrolled: true, pending: PENDING2 })], NOW + 122500, NOW + 122500);
+check("schedule resets when request id changes (rr_1 -> rr_2)",
+  w._pendingPoll["https://vl.example.com"] && w._pendingPoll["https://vl.example.com"].reqId === "rr_2" && w._pendingPoll["https://vl.example.com"].attempts === 0,
+  JSON.stringify(w._pendingPoll));
+
+// 3. Disable failing (69) during a tick: tick skips while busy without tearing down schedule;
+//    after disable fails (overwriting .result with kind=disable, keeping waitEnded), next tick still fires renewal-poll.
+w = widget(true, { servers: { "https://vl.example.com": { waitEnded: W69, busy: { kind: "disable", pid: 77 } } } });
+w._renewSeen["https://vl.example.com"] = true;
+w.considerRenewals(pendingRow, NOW + 60000, NOW + 60000);
+check("while Disable runs during a tick: tick skips without tearing down schedule", w.calls.length === 0 && !!w._pendingPoll["https://vl.example.com"]);
+w.renewalInfo = { servers: { "https://vl.example.com": { waitEnded: W69, result: { kind: "disable", code: 69, outcome: "error", credentialId: "crd_1", text: "Server unreachable; remote renewal is unchanged", at: (NOW + 61000) / 1000 } } } };
+w.considerRenewals(pendingRow, NOW + 62000, NOW + 62000);
+check("after Disable fails (69): next tick still fires renewal-poll",
+  w.calls.length === 1 && w.calls[0] === "renewal-poll https://vl.example.com", w.calls.join("; "));
+
+// 4. Remembering pending (req + url) seen during --wait so 69 with null URL keeps link,
+//    then denial recorded elsewhere clears Waiting and shows denied.
+w = widget(true, { servers: { "https://vl.example.com": { run: { kind: "renew", pid: 42, url: PENDING.url, expiresAt: PENDING.expiresAt } } } });
+w._renewSeen["https://vl.example.com"] = true;
+w.considerRenewals(pendingRow, NOW, NOW);
+check("remembers pending (req + url) seen during --wait",
+  w.seenPendingOf("https://vl.example.com") && w.seenPendingOf("https://vl.example.com").url === PENDING.url);
+const nullUrlRow = [server({ state: "warning" }, { enrolled: true, pending: { requestedAt: PENDING.requestedAt, expiresAt: PENDING.expiresAt, url: null } })];
+w.renewalInfo = { servers: { "https://vl.example.com": { waitEnded: Object.assign({}, W69, { url: null }) } } };
+w.considerRenewals(nullUrlRow, NOW + 60000, NOW + 60000);
+check("69 with null URL fills remembered URL on pending and still schedules renewal-poll",
+  nullUrlRow[0].remoteRenewal.pending.url === PENDING.url && w.calls.length === 1 && w.calls[0] === "renewal-poll https://vl.example.com",
+  JSON.stringify(nullUrlRow[0].remoteRenewal.pending) + " calls=" + w.calls.join("; "));
+
+// Verify probe merge when a newer offline refresh completed while Verify was in flight.
+w = widget(true);
+const newerRows = [
+  server({ server: "https://vl.example.com", credentialId: "crd_1" }, { enrolled: true, disabled: true, pending: null }),
+  server({ server: "https://two.example.com", credentialId: "crd_new" }, { enrolled: true, pending: null }),
+];
+const verifyRows = [
+  { server: "https://vl.example.com", credentialId: "crd_1", remoteRenewal: { enrolled: true, pending: PENDING }, probe: { state: "valid" } },
+  { server: "https://two.example.com", credentialId: "crd_old", probe: { state: "invalid", detail: "revoked" } },
+];
+const merged = w.mergeProbeResults(newerRows, verifyRows);
+check("verify probe merges onto matching server+credential while keeping newer renewal snapshot",
+  merged[0].probe && merged[0].probe.state === "valid"
+  && merged[0].remoteRenewal.disabled === true && merged[0].remoteRenewal.pending === null
+  && merged[1].probe === undefined,
+  JSON.stringify(merged));
 
 // ---- Panel.qml: the row's last answer, disabled toggle, ask-on-phone, and switch note.
 const panel = { nowMs: NOW, Qt: { formatTime: () => "12:00", formatDate: () => "Dec 6" } };
 vm.createContext(panel);
-vm.runInContext(["outcomeWords", "clockText", "renewalLine", "switchLine", "canAskRemote", "switchEnabled", "switchOn"].map((n) => fn("Panel.qml", n)).join("\n"), panel);
+vm.runInContext(["outcomeWords", "clockText", "effectivePending", "renewalLine", "switchLine", "canAskRemote", "switchRowVisible", "switchEnabled", "switchOn"].map((n) => fn("Panel.qml", n)).join("\n"), panel);
 const row = (rr, over) => Object.assign({ credentialId: "crd_1", state: "warning", expired: false, remoteRenewal: widget(true).renewalFields(rr) }, over || {});
 const at = NOW / 1000 - 60;
 const finMs = NOW - 60000;
@@ -172,6 +283,13 @@ check("nothing while a request waits (active --wait)", panel.renewalLine(row({ e
 check("69/75 explanation shows under waiting row once --wait ends",
   panel.renewalLine(row({ enrolled: true, pending: PENDING }), { result: { kind: "renew", outcome: "unreachable", code: 69, credentialId: "crd_1", text: "Server unreachable; the request is kept", at, finishedAtMs: finMs, hadPending: true } }, false, NOW)
     === "Server unreachable; the request is kept");
+check("older snapshot's lastOutcome does NOT hide a newer same-credential 69/75 explanation",
+  panel.renewalLine(row({ enrolled: true, lastOutcome: "denied" }), { result: { kind: "renew", outcome: "unreachable", code: 69, credentialId: "crd_1", text: "Server unreachable; the request is kept", at, finishedAtMs: finMs, hadPending: true } }, false, finMs - 500)
+    === "Server unreachable; the request is kept"
+  && panel.renewalLine(row({ enrolled: true, lastOutcome: "denied" }), { result: { kind: "renew", outcome: "pending", code: 75, credentialId: "crd_1", text: "Still waiting for approval; the request stays open", at, finishedAtMs: finMs, hadPending: true } }, false, finMs - 500)
+    === "Still waiting for approval; the request stays open"
+  && panel.renewalLine(row({ enrolled: true, lastOutcome: "denied" }), { result: { kind: "renew", outcome: "unreachable", code: 69, credentialId: "crd_1", text: "Server unreachable; the request is kept", at, finishedAtMs: finMs, hadPending: true } }, false, finMs + 500)
+    === "Denied on the other device");
 check("stale 69 explanation is NOT pruned by a status read started before the run finished",
   panel.renewalLine(row(ON), { result: { kind: "renew", outcome: "unreachable", code: 69, credentialId: "crd_1", text: "Server unreachable; the request is kept", at, finishedAtMs: finMs, hadPending: true } }, false, finMs - 500)
     === "Server unreachable; the request is kept");
@@ -202,10 +320,26 @@ check("disabled server: toggle is off and disabled, note says sign in again, ask
   && panel.switchLine(row({ enrolled: true, disabled: true }), {}) === "Turned off for this session. Sign in again to turn it on."
   && panel.canAskRemote(row({ enrolled: true, disabled: true }), false, false) === false
   && panel.canAskRemote(row({ enrolled: true, disabled: false }), false, false) === true);
+check("expired disabled server keeps the disabled switch row and sign-in note (toggle unavailable)",
+  panel.switchRowVisible(row({ enrolled: true, disabled: true }, { expired: true, state: "expired" })) === true
+  && panel.switchEnabled(row({ enrolled: true, disabled: true }, { expired: true, state: "expired" })) === false
+  && panel.switchOn(row({ enrolled: true, disabled: true }, { expired: true, state: "expired" }), false) === false
+  && panel.switchLine(row({ enrolled: true, disabled: true }, { expired: true, state: "expired" }), {}) === "Turned off for this session. Sign in again to turn it on."
+  && panel.switchRowVisible(row({ enrolled: true, disabled: false }, { expired: true, state: "expired" })) === false);
 check("enable refusal (rule disabled) is tied to its credential and dropped on a fresh sign-in",
   panel.switchLine(row({ enrolled: false }, { credentialId: "crd_1" }), { result: { kind: "enable", code: 79, credentialId: "crd_1", text: "Turned off for this session. Sign in again to turn it on.", at } })
     === "Turned off for this session. Sign in again to turn it on."
   && panel.switchLine(row({ enrolled: false }, { credentialId: "crd_2" }), { result: { kind: "enable", code: 79, credentialId: "crd_1", text: "Turned off for this session. Sign in again to turn it on.", at } })
     === "");
+// 69 with a null URL still shows Waiting with its remembered link; then a denial
+// recorded elsewhere (fresh status read with pending: null, lastOutcome: denied) shows denied.
+const seenMem = { req: "rr_1", url: PENDING.url, expiresAt: PENDING.expiresAt, credentialId: "crd_1" };
+const recNullUrl69 = { waitEnded: { req: "rr_1", url: null, expiresAt: PENDING.expiresAt, code: 69, outcome: "unreachable", text: "Server unreachable; the request is kept", credentialId: "crd_1", at, finishedAtMs: finMs } };
+const epNull = panel.effectivePending(row({ enrolled: true, pending: { requestedAt: PENDING.requestedAt, expiresAt: PENDING.expiresAt, url: null } }), recNullUrl69, seenMem, NOW);
+const epDeniedElsewhere = panel.effectivePending(row({ enrolled: true, pending: null, lastOutcome: "denied" }), recNullUrl69, seenMem, finMs + 500);
+check("69 with null URL keeps Waiting + link from remembered pending, then denial elsewhere clears Waiting and shows denied",
+  epNull && epNull.url === PENDING.url
+  && epDeniedElsewhere === null
+  && panel.renewalLine(row({ enrolled: true, pending: null, lastOutcome: "denied" }), recNullUrl69, false, finMs + 500) === "Denied on the other device");
 
 process.exit(failed ? 1 : 0);

@@ -102,7 +102,7 @@ EOF
   widget '{}'
   unset FAKE_VERSION FAKE_WAIT FAKE_CHOICE FAKE_LOGIN_RC FAKE_LOGIN_SLEEP FAKE_START_FAIL \
     FAKE_OPENED FAKE_SET_FAIL FAKE_LIST_FAIL FAKE_NO_AVATARS FAKE_TAG FAKE_LATEST FAKE_CURL_FAIL FAKE_SUMS_STATUS FAKE_SERVER_VERSION FAKE_STDERR FAKE_STATUS_FAIL FAKE_STATUS_SLEEP VARLATCH_SERVER \
-    FAKE_RENEW FAKE_RENEW_SLEEP FAKE_ENABLE FAKE_CONFIRM FAKE_CONFIRM_SLEEP FAKE_CLEANUP_LEFT FAKE_AGENT_RUN FAKE_NO_CANCEL FAKE_CANCEL FAKE_WHOAMI
+    FAKE_RENEW FAKE_RENEW_SLEEP FAKE_ENABLE FAKE_CONFIRM FAKE_CONFIRM_SLEEP FAKE_CLEANUP_LEFT FAKE_AGENT_RUN FAKE_NO_CANCEL FAKE_CANCEL FAKE_WHOAMI FAKE_WHOAMI_SLEEP FAKE_DISABLE_FAIL
 }
 
 # The widget's entry in shell.json: the fake CLI plus the given settings.
@@ -1222,13 +1222,24 @@ check "disabled server (no pending): ask on phone does not call CLI and says sig
 check "disabled server in menu: switch shows off with note (action login, not enable) and Ask on phone is hidden" \
   "menu_has '(.[\"varlatch.rrswitch0\"] | .label == \"Remote renewal: off\" and .description == \"Turned off for this session. Sign in again to turn it on.\" and (.action | test(\"login\"))) and (has(\"varlatch.rrask0\") | not)'" \
   "$(menu_json | jq -c 'with_entries(select(.key | startswith("varlatch.rr")))')"
+rr_status true false "$RR_OFF"; "$H" sync-menu
+check "expired disabled server in menu: keeps disabled off row and sign-in action" \
+  "menu_has '(.[\"varlatch.rrswitch0\"] | .label == \"Remote renewal: off\" and .description == \"Turned off for this session. Sign in again to turn it on.\" and (.action | test(\"login\"))) and (has(\"varlatch.rrask0\") | not)'" \
+  "$(menu_json | jq -c 'with_entries(select(.key | startswith("varlatch.rr")))')"
+rr_status true false "$RR_ON"; "$H" sync-menu
+check "expired non-disabled server in menu: no switch row" \
+  "menu_has 'has(\"varlatch.rrswitch0\") | not'" \
+  "$(menu_json | jq -c 'with_entries(select(.key | startswith("varlatch.rr")))')"
 rr_status false true "$(jq -c --argjson p "$PENDING" '.pending = $p' <<<"$RR_OFF")"; "$H" sync-menu
 check "disabled server with a waiting request: waiting row and cancel still show, Ask on phone hidden" \
   "menu_has 'has(\"varlatch.rrwait0\") and has(\"varlatch.rrcancel0\") and (has(\"varlatch.rrask0\") | not)'" \
   "$(menu_json | jq -c 'with_entries(select(.key | startswith("varlatch.rr")))')"
-: > "$T/calls.log"; FAKE_RENEW=cancelled-disabled "$H" renew-remote "$SRV" --resume
-check "disabled server with a waiting request: --resume settles it (cancelled, rule disabled)" \
-  "[ \"\$(renews)\" = 1 ] && [ \"\$(result .code)\" = 81 ] && [ \"\$(result .text)\" = 'Turned off for this session. Sign in again to turn it on.' ]" "$(cat "$R")"
+: > "$T/calls.log"; "$H" renew-remote "$SRV" --resume
+check "disabled server with a waiting request: --resume never runs session renew --remote" \
+  "[ \"\$(renews)\" = 0 ] && ! calls | grep -q 'cli session renew'" "$(calls)"
+: > "$T/calls.log"; FAKE_WHOAMI=cancelled-disabled "$H" renewal-poll "$SRV"
+check "disabled server start-up settles via whoami --json (never session renew --remote)" \
+  "calls | grep -qx 'cli whoami --server https://vl.example.com --json' && ! calls | grep -q 'cli session renew' && [ \"\$(rr_field .pending)\" = null ] && [ \"\$(rr_field .lastOutcome)\" = '\"cancelled\"' ] && calls | grep -q 'Turned off for this session. Sign in again to turn it on.'" "$(calls; cat "$T/status.json")"
 rr_status false true "$RR_ON"; rm -f "$R"
 FAKE_RENEW=refuse-disabled "$H" renew-remote "$SRV"
 check "renew refused with rule disabled: plain disabled wording (not generic Refused)" \
@@ -1257,9 +1268,39 @@ rr_status false true "$RR_ON"; rm -f "$R"; : > "$T/calls.log"
 FAKE_RENEW=unreachable-pending "$H" renew-remote "$SRV"
 check "69 with pending kept: records hadPending and finishedAtMs, clears run, menu keeps waiting + cancel" \
   "jq -e '.servers[\"https://vl.example.com\"] | (has(\"run\") | not) and .result.code == 69 and .result.hadPending == true and (.result.finishedAtMs | type) == \"number\"' '$R' >/dev/null && \"\$H\" sync-menu && menu_has 'has(\"varlatch.rrwait0\") and has(\"varlatch.rrcancel0\")'" "$(cat "$R")"
+: > "$T/calls.log"; "$H" renew-remote "$SRV" --resume
+check "after 69 with pending kept: --resume does not start another session renew --remote" \
+  "[ \"\$(renews)\" = 0 ] && ! calls | grep -q 'cli session renew'" "$(calls)"
 : > "$T/calls.log"; FAKE_WHOAMI=pending "$H" renewal-poll "$SRV"
-check "renewal-poll while still pending: runs whoami --json (never session renew --remote), keeps 69 explanation" \
-  "calls | grep -qx 'cli whoami --server https://vl.example.com --json' && ! calls | grep -q 'cli session renew' && jq -e '.servers[\"https://vl.example.com\"].result.code == 69' '$R' >/dev/null" "$(calls; cat "$R")"
+check "renewal-poll while still pending: runs whoami --json (never session renew --remote), records pollAtMs, keeps 69 explanation" \
+  "calls | grep -qx 'cli whoami --server https://vl.example.com --json' && ! calls | grep -q 'cli session renew' && jq -e '.servers[\"https://vl.example.com\"] | .result.code == 69 and (.pollAtMs | type) == \"number\" and (has(\"run\") | not)' '$R' >/dev/null" "$(calls; cat "$R")"
+# Busy lock: renewal-poll exits without calling whoami and without writing pollAtMs.
+jq 'del(.servers["https://vl.example.com"].pollAtMs)' "$R" > "$R.new" && mv "$R.new" "$R"
+lock_hash=$(printf '%s' "$SRV" | sha256sum | cut -c1-16)
+: > "$T/calls.log"
+(
+  exec 8>"$S/renewal-$lock_hash.lock"
+  flock -x 8
+  "$H" renewal-poll "$SRV"
+  true
+)
+check "renewal-poll when per-server lock is busy: does not run whoami and does not write pollAtMs" \
+  "! calls | grep -q 'cli whoami' && jq -e '.servers[\"https://vl.example.com\"] | has(\"pollAtMs\") | not' '$R' >/dev/null" "$(calls; cat "$R")"
+# Slow 22 s whoami poll: renew-cancel stops it promptly and runs --cancel instead of timing out on the lock.
+rr_status false true "$(jq -c --argjson p "$PENDING" '.pending = $p' <<<"$RR_ON")"
+: > "$T/calls.log"
+FAKE_WHOAMI_SLEEP=22 FAKE_WHOAMI=pending "$H" renewal-poll "$SRV" & slow_poll=$!
+wait_run poll
+t0=$(date +%s)
+"$H" renew-cancel "$SRV"; cancel_rc=$?
+t1=$(date +%s)
+for _ in $(seq 1 50); do kill -0 "$slow_poll" 2>/dev/null || break; sleep 0.1; done
+wait "$slow_poll" 2>/dev/null || true
+check "slow 22s whoami poll does not block renew-cancel (stops poll child and runs --cancel promptly)" \
+  "[ $cancel_rc -eq 0 ] && [ $((t1 - t0)) -lt 10 ] && ! kill -0 $slow_poll 2>/dev/null && calls | grep -qx 'cli session renew --remote --cancel --server https://vl.example.com --json' && [ \"\$(result .code)\" = 81 ] && [ \"\$(rr_field .pending)\" = null ]" "rc=$cancel_rc elapsed=$((t1 - t0))s; $(calls; cat "$R")"
+# Restore pending + 69 result to test approve settlement via renewal-poll.
+rr_status false true "$RR_ON"; rm -f "$R"
+FAKE_RENEW=unreachable-pending "$H" renew-remote "$SRV"
 : > "$T/calls.log"; FAKE_WHOAMI=approve "$H" renewal-poll "$SRV"
 check "renewal-poll when approved: settles to new credential, prunes 69 explanation, notifies and refreshes" \
   "calls | grep -qx 'cli whoami --server https://vl.example.com --json' && ! calls | grep -q 'cli session renew' && [ \"\$(rr_field .pending)\" = null ] && [ \"\$(jq -r '.servers[0].credentialId' '$T/status.json')\" = crd_2 ] && jq -e '.servers[\"https://vl.example.com\"] | has(\"result\") | not' '$R' >/dev/null && calls | grep -q 'Renewed your session on vl.example.com from another device.' && calls | grep -q 'omarchy-shell varlatch refresh'" "$(calls; cat "$R")"
@@ -1282,6 +1323,48 @@ rr_status false true "$(jq -c --argjson p "$PENDING" '.pending = $p' <<<"$RR_OFF
 : > "$T/calls.log"; FAKE_WHOAMI=cancelled-disabled "$H" renewal-poll "$SRV"
 check "disabled server with pending: renewal-poll runs whoami and settles it" \
   "calls | grep -qx 'cli whoami --server https://vl.example.com --json' && [ \"\$(rr_field .pending)\" = null ] && [ \"\$(rr_field .lastOutcome)\" = '\"cancelled\"' ] && calls | grep -q 'Turned off for this session. Sign in again to turn it on.'" "$(calls; cat "$T/status.json")"
+
+section "remote renewal: level-triggered background resume edge cases"
+# 1. Stale delayed status read never settles the request; ONLY whoami settles it.
+rr_status false true "$RR_ON"; rm -f "$R"
+FAKE_RENEW=unreachable-pending "$H" renew-remote "$SRV"
+: > "$T/calls.log"
+FAKE_STATUS_SLEEP=0.2 "$H" sync-menu
+check "offline status read never settles the pending request (waitEnded kept)" \
+  "! calls | grep -q 'cli whoami' && [ \"\$(rr_field .pending)\" != null ] && jq -e '.servers[\"https://vl.example.com\"].waitEnded.req == \"rr_1\"' '$R' >/dev/null" "$(calls; cat "$R")"
+: > "$T/calls.log"; FAKE_WHOAMI=approve "$H" renewal-poll "$SRV"
+check "only whoami settles the request after a stale delayed read" \
+  "calls | grep -qx 'cli whoami --server https://vl.example.com --json' && ! calls | grep -q 'cli session renew' && [ \"\$(rr_field .pending)\" = null ] && jq -e '.servers[\"https://vl.example.com\"] | has(\"waitEnded\") | not' '$R' >/dev/null" "$(calls; cat "$R")"
+
+# 2. Cancel returning 69 with the request still pending, then whoami resume settles it.
+rr_status false true "$(jq -c --argjson p "$PENDING" '.pending = $p' <<<"$RR_ON")"; rm -f "$R"; : > "$T/calls.log"
+FAKE_CANCEL=unreachable-pending "$H" renew-cancel "$SRV"
+check "cancel returning 69 with pending kept: records waitEnded and clears busy" \
+  "[ \"\$(rr_field .pending)\" != null ] && jq -e '.servers[\"https://vl.example.com\"] | .waitEnded.code == 69 and .waitEnded.req == \"rr_1\" and .waitEnded.url == \"https://vl.example.com/me/renewals/rr_1\" and (has(\"busy\") | not)' '$R' >/dev/null" "$(cat "$R")"
+: > "$T/calls.log"; FAKE_WHOAMI=approve "$H" renewal-poll "$SRV"
+check "after cancel returned 69: renewal-poll (whoami) settles the request" \
+  "calls | grep -qx 'cli whoami --server https://vl.example.com --json' && [ \"\$(rr_field .pending)\" = null ] && jq -e '.servers[\"https://vl.example.com\"] | has(\"waitEnded\") | not' '$R' >/dev/null" "$(calls; cat "$R")"
+
+# 3. Disable failing (69) during a tick: preserves waitEnded, clears busy, then whoami settles it.
+rr_status false true "$RR_ON"; rm -f "$R"
+FAKE_RENEW=unreachable-pending "$H" renew-remote "$SRV"
+: > "$T/calls.log"; FAKE_DISABLE_FAIL=69 "$H" renewal-disable "$SRV"
+check "disable failing (69): preserves waitEnded for the pending request and clears busy" \
+  "jq -e '.servers[\"https://vl.example.com\"] | .result.kind == \"disable\" and .result.code == 69 and .waitEnded.code == 69 and .waitEnded.req == \"rr_1\" and (has(\"busy\") | not)' '$R' >/dev/null" "$(cat "$R")"
+: > "$T/calls.log"; FAKE_WHOAMI=deny "$H" renewal-poll "$SRV"
+check "after failed disable: renewal-poll (whoami) still settles the request" \
+  "calls | grep -qx 'cli whoami --server https://vl.example.com --json' && [ \"\$(rr_field .pending)\" = null ] && [ \"\$(rr_field .lastOutcome)\" = '\"denied\"' ] && jq -e '.servers[\"https://vl.example.com\"] | has(\"waitEnded\") | not' '$R' >/dev/null" "$(calls; cat "$R")"
+
+# 4. 69 with a null URL preserves remembered link (renewal-open works), then denial recorded elsewhere shows denied.
+rr_status false true "$(jq -c --argjson p "$PENDING" '.pending = $p' <<<"$RR_ON")"; rm -f "$R"
+FAKE_RENEW=unreachable-null-url "$H" renew-remote "$SRV"
+: > "$T/opened.log"; "$H" renewal-open "$SRV"
+check "69 with a null URL keeps remembered URL in waitEnded so renewal-open still opens the request page" \
+  "[ \"\$(rr_field .pending.url)\" = null ] && jq -e '.servers[\"https://vl.example.com\"].waitEnded.url == \"https://vl.example.com/me/renewals/rr_1\"' '$R' >/dev/null && grep -qx 'server https://vl.example.com https://vl.example.com/me/renewals/rr_1' '$T/opened.log'" "$(cat "$R"; cat "$T/opened.log")"
+rr_status false true "$(jq -c '.pending = null | .lastOutcome = "denied"' <<<"$RR_ON")"
+"$H" sync-menu
+check "after denial recorded elsewhere: waiting row is gone in menu" \
+  "menu_has '(has(\"varlatch.rrwait0\") | not) and has(\"varlatch.rrask0\")'" "$(menu_json | jq -c 'with_entries(select(.key | startswith("varlatch.rr")))')"
 
 section "remote renewal: S3 empty or missing outcome in JSON"
 rr_status false true "$RR_ON"; rm -f "$R"

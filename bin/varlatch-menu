@@ -758,6 +758,7 @@ renewal_run() {
   case "$kind" in
     renew) want=" session renew --remote " ;;
     enable) want=" session remote-renewal enable " ;;
+    poll) want=" whoami --server " ;;
     *) return 1 ;;
   esac
   cmd=" $(tr '\0' ' ' < "/proc/$pid/cmdline" 2>/dev/null || true)"
@@ -905,18 +906,52 @@ enroll_words() {
   printf '%s' "${words:-Remote renewal could not be turned on (exit $code)}"
 }
 
+# Extract the request id from a renewal page URL (e.g. .../me/renewals/rr_1).
+req_id_of_url() {
+  local u=${1:-}
+  u=${u%%\?*}
+  u=${u%%#*}
+  case "$u" in
+    */me/renewals/*) printf '%s' "${u##*/me/renewals/}" ;;
+    *) printf '%s' "$u" ;;
+  esac
+}
+
 # Record a server's last answer ($2 kind, $3 outcome, $4 exit code, $5
 # words, $6 the source credential id, $7 hadPending true|false) and forget
 # its run, except for disable, which runs beside a waiting run and leaves
-# it alone.
+# it alone. Terminal renew/cancel outcomes clear waitEnded; disable/enable
+# never touch waitEnded so a failed disable cannot drop a pending retry.
 renewal_result() {
   local had_pending=${7:-false}
-  renewal_edit '.servers[$s] = ((.servers[$s] // {}) | (if $k == "disable" then . else del(.run, .stopping) end)
+  renewal_edit '.servers[$s] = ((.servers[$s] // {})
+    | (if $k == "disable" then . else del(.run, .stopping) end)
+    | (if ($k == "renew" or $k == "cancel") and ($c | tonumber) != 69 and ($c | tonumber) != 75 then del(.waitEnded) else . end)
     | .result = ({kind: $k, outcome: $o, code: ($c | tonumber), text: $t,
                   credentialId: (if $id == "" then null else $id end),
                   at: (now | floor), finishedAtMs: (now * 1000 | floor)}
                   + (if $hp then {hadPending: true} else {} end)))' \
     --arg s "$1" --arg k "$2" --arg o "$3" --arg c "$4" --arg t "$5" --arg id "${6:-}" --argjson hp "$had_pending"
+}
+
+# Record that a --wait or --cancel ended 69/75 for a pending request,
+# preserving its request id (as "req") and page URL even if the 69 JSON had
+# a null URL. Separate from .result so a failed disable/enable cannot erase it.
+renewal_wait_ended() {
+  renewal_edit '.servers[$s] = ((.servers[$s] // {})
+    | .waitEnded = {req: (if $req == "" then null else $req end),
+                    url: (if $u == "" then null else $u end),
+                    expiresAt: (if $e == "" then null else $e end),
+                    code: ($c | tonumber), outcome: $o, text: $t,
+                    credentialId: (if $id == "" then null else $id end),
+                    at: (now | floor), finishedAtMs: (now * 1000 | floor)})' \
+    --arg s "$1" --arg req "$2" --arg u "$3" --arg e "$4" --arg c "$5" --arg o "$6" --arg t "$7" --arg id "${8:-}"
+}
+
+# True when a recorded busy pid+boot is still alive.
+busy_alive() {
+  local pid=$1 boot=$2
+  [[ "$pid" =~ ^[0-9]+$ ]] && { [ -z "$boot" ] || [ "$boot" = "$(boot_id)" ]; } && kill -0 "$pid" 2>/dev/null
 }
 
 # Run the CLI ($@) in its own session, recording it as $RUN_SERVER's
@@ -1344,7 +1379,15 @@ PY
     [ -n "$entry" ] || exit 0
     now=$(date +%s)
     case "$mode" in
-      resume) jq -e '.remoteRenewal.pending != null' <<<"$entry" >/dev/null || exit 0 ;;
+      resume)
+        jq -e '.remoteRenewal | .pending != null and (.disabled | not)' <<<"$entry" >/dev/null || exit 0
+        cred_now=$(jq -r '.credentialId // empty' <<<"$entry")
+        if jq -e --arg s "$server" --arg c "$cred_now" \
+            '(.servers[$s].waitEnded | type == "object" and ((.credentialId // "") == $c))
+             or (.servers[$s].result | (.kind == "renew" or .kind == "cancel") and (.code == 69 or .code == 75) and ((.credentialId // "") == $c))' \
+            "$RENEWAL_FILE" >/dev/null 2>&1; then
+          exit 0
+        fi ;;
       auto)
         jq -e '.remoteRenewal | .enrolled and (.disabled | not) and .pending == null and .lastOutcome == null and (.chainEndPending | not)' \
           <<<"$entry" >/dev/null || exit 0
@@ -1383,13 +1426,28 @@ PY
     retry=$(jq -r 'if (.retryAfter | type) == "string" then .retryAfter else empty end' <<<"$doc" 2>/dev/null || true)
     eff_outcome=${outcome:-$(outcome_for_code "$RUN_RC")}
     words=$(renewal_words "$outcome" "$RUN_RC" "$rule" "$retry" "$RUN_ERR")
+    after_entry=$(server_entry "$server" || true)
+    pending_url=$(jq -r 'if (.url | type) == "string" then .url else empty end' <<<"$doc" 2>/dev/null || true)
+    [ -n "$pending_url" ] || pending_url=$(jq -r 'if (.remoteRenewal.pending.url | type) == "string" then .remoteRenewal.pending.url else empty end' <<<"$after_entry" 2>/dev/null || true)
+    [ -n "$pending_url" ] || pending_url=${RUN_URL:-}
+    [ -n "$pending_url" ] || pending_url=$(jq -r --arg s "$server" --arg c "$credential" '.servers[$s].waitEnded | select((.credentialId // "") == $c) | .url // empty' "$RENEWAL_FILE" 2>/dev/null || true)
+    pending_exp=$(jq -r 'if (.expiresAt | type) == "string" then .expiresAt else empty end' <<<"$doc" 2>/dev/null || true)
+    [ -n "$pending_exp" ] || pending_exp=$(jq -r 'if (.remoteRenewal.pending.expiresAt | type) == "string" then .remoteRenewal.pending.expiresAt else empty end' <<<"$after_entry" 2>/dev/null || true)
+    [ -n "$pending_exp" ] || pending_exp=${RUN_EXPIRES:-}
+    pending_req=$(jq -r 'if (.requestId | type) == "string" then .requestId else empty end' <<<"$doc" 2>/dev/null || true)
+    [ -n "$pending_req" ] || pending_req=$(req_id_of_url "$pending_url")
     had_pending=false
     if [ "$RUN_RC" -eq 75 ] || [ "$eff_outcome" = pending ]; then
       had_pending=true
     elif [ "$RUN_RC" -eq 69 ] || [ "$eff_outcome" = unreachable ]; then
-      server_entry "$server" | jq -e '.remoteRenewal.pending != null' >/dev/null 2>&1 && had_pending=true
+      if jq -e '.remoteRenewal.pending != null' <<<"$after_entry" >/dev/null 2>&1 || [ -n "$pending_url" ]; then
+        had_pending=true
+      fi
     fi
     renewal_result "$server" renew "${eff_outcome:-error}" "$RUN_RC" "$words" "$credential" "$had_pending"
+    if [ "$had_pending" = true ]; then
+      renewal_wait_ended "$server" "$pending_req" "$pending_url" "$pending_exp" "$RUN_RC" "${eff_outcome:-error}" "$words" "$credential"
+    fi
     host=$(host_of "$server")
     case "$RUN_RC:$eff_outcome" in
       0:approved) notify "Renewed your session on $host from another device." ;;
@@ -1401,23 +1459,39 @@ PY
 
   renew-cancel)
     # Cancel a server's waiting renewal request: stop the run waiting for
-    # it first, then `session renew --remote --cancel`.
+    # it (or a background whoami poll holding the lock) first, then run
+    # `session renew --remote --cancel`.
     server=${2:?server}
     renewal_cancel_capable || { notify "Cancelling a remote renewal needs a newer Varlatch CLI."; exit 0; }
-    run=$(renewal_run "$server" || true)
-    if [ -n "$run" ]; then
-      renewal_edit '.servers[$s].stopping = true' --arg s "$server"
-      pid=$(jq -r '.pid' <<<"$run")
-      kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
-    fi
     host=$(host_of "$server")
-    if ! renewal_lock "$server" 15; then
+    RUN_ERR=$(mktemp)
+    trap 'rm -f "$RUN_ERR"; renewal_edit ".servers[\$s] |= ((. // {}) | del(.busy))" --arg s "$server" || true' EXIT
+    trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+    renewal_edit '.servers[$s] = ((.servers[$s] // {}) | .busy = {kind: "cancel", pid: ($p | tonumber), boot: $b})' \
+      --arg s "$server" --arg p "$$" --arg b "$(boot_id)" || true
+    locked=false
+    for _ in $(seq 1 75); do
+      run=$(renewal_run "$server" || true)
+      if [ -n "$run" ]; then
+        renewal_edit '.servers[$s].stopping = true' --arg s "$server"
+        pid=$(jq -r '.pid' <<<"$run")
+        kill -TERM -- "-$pid" 2>/dev/null || kill -TERM "$pid" 2>/dev/null || true
+      fi
+      if renewal_lock "$server" 0; then
+        locked=true
+        break
+      fi
+      sleep 0.2
+    done
+    if [ "$locked" != true ]; then
       notify-send -a Varlatch -u critical "Varlatch" "The renewal request for $host could not be cancelled: a step is still running. Try again."
       exit 1
     fi
-    credential=$(server_entry "$server" | jq -r '.credentialId // empty' 2>/dev/null || true)
-    RUN_ERR=$(mktemp)
-    trap 'rm -f "$RUN_ERR"' EXIT
+    before_entry=$(server_entry "$server" || true)
+    credential=$(jq -r '.credentialId // empty' <<<"$before_entry" 2>/dev/null || true)
+    before_url=$(jq -r 'if (.remoteRenewal.pending.url | type) == "string" then .remoteRenewal.pending.url else empty end' <<<"$before_entry" 2>/dev/null || true)
+    [ -n "$before_url" ] || before_url=$(jq -r --arg s "$server" --arg c "$credential" '.servers[$s].waitEnded | select((.credentialId // "") == $c) | .url // empty' "$RENEWAL_FILE" 2>/dev/null || true)
+    before_exp=$(jq -r 'if (.remoteRenewal.pending.expiresAt | type) == "string" then .remoteRenewal.pending.expiresAt else empty end' <<<"$before_entry" 2>/dev/null || true)
     out=$(run_cli session renew --remote --cancel --server "$server" --json 2>"$RUN_ERR") && rc=0 || rc=$?
     doc=$(jq -c 'select(type == "object")' <<<"$out" 2>/dev/null | tail -n 1 || true)
     outcome=$(jq -r 'if (.outcome | type) == "string" then .outcome else empty end' <<<"$doc" 2>/dev/null || true)
@@ -1425,19 +1499,31 @@ PY
     retry=$(jq -r 'if (.retryAfter | type) == "string" then .retryAfter else empty end' <<<"$doc" 2>/dev/null || true)
     if [ "$rc" -eq 0 ] && [ "$outcome" = none ]; then
       # Nothing waiting: clear any waiting row and stale wait result; never an error.
-      renewal_edit '.servers[$s] |= ((. // {}) | del(.run, .stopping) | if (.result.kind == "renew" or .result.kind == "cancel") then del(.result) else . end)' --arg s "$server"
+      renewal_edit '.servers[$s] |= ((. // {}) | del(.run, .stopping, .waitEnded) | if (.result.kind == "renew" or .result.kind == "cancel") then del(.result) else . end)' --arg s "$server"
       refresh_widget
       exit 0
     fi
     eff_outcome=${outcome:-$(outcome_for_code "$rc")}
     words=$(renewal_words "$outcome" "$rc" "$rule" "$retry" "$RUN_ERR")
+    after_entry=$(server_entry "$server" || true)
+    pending_url=$(jq -r 'if (.url | type) == "string" then .url else empty end' <<<"$doc" 2>/dev/null || true)
+    [ -n "$pending_url" ] || pending_url=$(jq -r 'if (.remoteRenewal.pending.url | type) == "string" then .remoteRenewal.pending.url else empty end' <<<"$after_entry" 2>/dev/null || true)
+    [ -n "$pending_url" ] || pending_url=$before_url
+    pending_exp=$(jq -r 'if (.expiresAt | type) == "string" then .expiresAt else empty end' <<<"$doc" 2>/dev/null || true)
+    [ -n "$pending_exp" ] || pending_exp=$(jq -r 'if (.remoteRenewal.pending.expiresAt | type) == "string" then .remoteRenewal.pending.expiresAt else empty end' <<<"$after_entry" 2>/dev/null || true)
+    [ -n "$pending_exp" ] || pending_exp=$before_exp
+    pending_req=$(jq -r 'if (.requestId | type) == "string" then .requestId else empty end' <<<"$doc" 2>/dev/null || true)
+    [ -n "$pending_req" ] || pending_req=$(req_id_of_url "$pending_url")
     had_pending=false
     if [ "$rc" -eq 75 ] || [ "$eff_outcome" = pending ]; then
       had_pending=true
     elif [ "$rc" -eq 69 ] || [ "$eff_outcome" = unreachable ]; then
-      server_entry "$server" | jq -e '.remoteRenewal.pending != null' >/dev/null 2>&1 && had_pending=true
+      jq -e '.remoteRenewal.pending != null' <<<"$after_entry" >/dev/null 2>&1 && had_pending=true
     fi
     renewal_result "$server" cancel "${eff_outcome:-error}" "$rc" "$words" "$credential" "$had_pending"
+    if [ "$had_pending" = true ]; then
+      renewal_wait_ended "$server" "$pending_req" "$pending_url" "$pending_exp" "$rc" "${eff_outcome:-error}" "$words" "$credential"
+    fi
     case "$rc:$eff_outcome" in
       0:approved) notify "Renewed your session on $host from another device." ;;
       81:* | 75:* | 69:*) notify "Remote renewal for $host: $words." ;;
@@ -1503,12 +1589,17 @@ PY
 
   renewal-disable)
     # Turn remote renewal off for a server's session: the server takes no
-    # more requests for it and closes the waiting ones.
+    # more requests for it and closes the waiting ones. Runs beside a
+    # waiting run and never clears waitEnded, so a failed disable cannot
+    # drop a pending whoami retry.
     server=${2:?server}
     renewal_capable || exit 0
     credential=$(server_entry "$server" | jq -r '.credentialId // empty' 2>/dev/null || true)
     RUN_ERR=$(mktemp)
-    trap 'rm -f "$RUN_ERR"' EXIT
+    trap 'rm -f "$RUN_ERR"; renewal_edit ".servers[\$s] |= ((. // {}) | del(.busy))" --arg s "$server" || true' EXIT
+    trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+    renewal_edit '.servers[$s] = ((.servers[$s] // {}) | .busy = {kind: "disable", pid: ($p | tonumber), boot: $b})' \
+      --arg s "$server" --arg p "$$" --arg b "$(boot_id)" || true
     run_cli session remote-renewal disable --server "$server" >/dev/null 2>"$RUN_ERR" && rc=0 || rc=$?
     case "$rc" in
       0) words="Remote renewal is off" ;;
@@ -1531,7 +1622,9 @@ PY
     # every server (`session cleanup` takes no server).
     renewal_capable || exit 0
     RUN_ERR=$(mktemp)
-    trap 'rm -f "$RUN_ERR"' EXIT
+    trap 'rm -f "$RUN_ERR"; renewal_edit "del(.cleanupBusy)" || true' EXIT
+    trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+    renewal_edit '.cleanupBusy = {pid: ($p | tonumber), boot: $b}' --arg p "$$" --arg b "$(boot_id)" || true
     out=$(run_cli session cleanup --json 2>"$RUN_ERR") && rc=0 || rc=$?
     not_tip=$(jq -r '[.servers[]?.chainEnds[]? | select(.answer == "not-tip")] | length' <<<"$out" 2>/dev/null || echo 0)
     too_old=$(jq -r '[.servers[]?.chainEnds[]? | select(.answer == "too-old")] | length' <<<"$out" 2>/dev/null || echo 0)
@@ -1556,7 +1649,8 @@ PY
     # no secret; it goes to the CLI on standard input all the same.
     server=${2:?server}
     url=$(renewal_run "$server" | jq -r '.url // empty' 2>/dev/null || true)
-    [ -n "$url" ] || url=$(server_entry "$server" | jq -r '.remoteRenewal.pending.url // empty' 2>/dev/null || true)
+    [ -n "$url" ] || url=$(server_entry "$server" | jq -r 'if (.remoteRenewal.pending.url | type) == "string" then .remoteRenewal.pending.url else empty end' 2>/dev/null || true)
+    [ -n "$url" ] || url=$(jq -r --arg s "$server" '.servers[$s].waitEnded.url // empty' "$RENEWAL_FILE" 2>/dev/null || true)
     if ! [[ "$url" =~ ^https?:// ]]; then
       notify "The request page is not known yet; try again in a moment."
       exit 0
@@ -1565,20 +1659,31 @@ PY
     ;;
 
   renewal-check)
-    # Forget a recorded run whose process is gone (killed before it could
-    # clean up, or from before a reboot). The widget runs this on a poll
-    # while the state shows a run.
+    # Forget a recorded run or busy marker whose process is gone (killed
+    # before it could clean up, or from before a reboot). The widget runs
+    # this on a poll while the state shows a run or busy action.
     for s in $(jq -r '.servers // {} | to_entries[] | select(.value.run != null) | .key | @base64' "$RENEWAL_FILE" 2>/dev/null); do
       s=$(printf '%s' "$s" | base64 -d)
       renewal_run "$s" >/dev/null || renewal_edit '.servers[$s] |= ((. // {}) | del(.run))' --arg s "$s"
     done
+    for s in $(jq -r '.servers // {} | to_entries[] | select(.value.busy != null) | .key | @base64' "$RENEWAL_FILE" 2>/dev/null); do
+      s=$(printf '%s' "$s" | base64 -d)
+      bpid=$(jq -r --arg s "$s" '.servers[$s].busy.pid // empty' "$RENEWAL_FILE" 2>/dev/null || true)
+      bboot=$(jq -r --arg s "$s" '.servers[$s].busy.boot // empty' "$RENEWAL_FILE" 2>/dev/null || true)
+      busy_alive "$bpid" "$bboot" || renewal_edit '.servers[$s] |= ((. // {}) | del(.busy))' --arg s "$s"
+    done
+    cpid=$(jq -r '.cleanupBusy.pid // empty' "$RENEWAL_FILE" 2>/dev/null || true)
+    cboot=$(jq -r '.cleanupBusy.boot // empty' "$RENEWAL_FILE" 2>/dev/null || true)
+    [ -z "$cpid" ] || busy_alive "$cpid" "$cboot" || renewal_edit 'del(.cleanupBusy)'
     ;;
 
   renewal-poll)
     # Bounded resume for a waiting request when no --wait run is active
-    # (after a --wait ended 69/75, or started elsewhere): `whoami` contacts
-    # the server and runs the CLI's beforeContact/Resume pass without ever
-    # creating a new request, including for a disabled server.
+    # (after a --wait ended 69/75, or for a disabled server): `whoami`
+    # contacts the server and runs the CLI's beforeContact/Resume pass
+    # without ever creating a new request. Recorded as kind "poll" so
+    # renew-cancel can stop a slow whoami instead of timing out on the lock;
+    # pollAtMs is written only after whoami runs to completion.
     server=${2:?server}
     renewal_capable || exit 0
     renewal_lock "$server" 0 || exit 0
@@ -1586,10 +1691,20 @@ PY
     [ -n "$before" ] || exit 0
     jq -e '.remoteRenewal.pending != null' <<<"$before" >/dev/null || exit 0
     before_cred=$(jq -r '.credentialId // empty' <<<"$before")
-    run_cli whoami --server "$server" --json >/dev/null 2>&1 || true
+    RUN_ERR=$(mktemp)
+    trap 'rm -f "$RUN_ERR"' EXIT
+    trap 'exit 129' HUP; trap 'exit 130' INT; trap 'exit 143' TERM
+    renewal_edit '.servers[$s] = ((.servers[$s] // {}) | del(.stopping))' --arg s "$server"
+    RUN_SERVER=$server RUN_KIND=poll RUN_URL="" RUN_EXPIRES=""
+    run_recorded whoami --server "$server" --json
+    if run_stopped; then
+      renewal_edit '.servers[$s] |= ((. // {}) | del(.run))' --arg s "$server"
+      exit 0
+    fi
+    renewal_edit '.servers[$s] |= ((. // {}) | del(.run, .stopping) | .pollAtMs = (now * 1000 | floor))' --arg s "$server"
     after=$(server_entry "$server" || true)
     if [ -n "$after" ] && jq -e '.remoteRenewal.pending == null' <<<"$after" >/dev/null; then
-      renewal_edit '.servers[$s] |= ((. // {}) | if (.result.kind == "renew" or .result.kind == "cancel") and (.result.code == 69 or .result.code == 75) then del(.result) else . end)' --arg s "$server"
+      renewal_edit '.servers[$s] |= ((. // {}) | del(.waitEnded) | if (.result.kind == "renew" or .result.kind == "cancel") and (.result.code == 69 or .result.code == 75) then del(.result) else . end)' --arg s "$server"
       after_cred=$(jq -r '.credentialId // empty' <<<"$after")
       outcome=$(jq -r '.remoteRenewal.lastOutcome // empty' <<<"$after")
       disabled=$(jq -r '.remoteRenewal.disabled == true' <<<"$after")
@@ -2166,18 +2281,17 @@ if ver.get("remoteRenewal") is True and not cli_missing:
             entries.append((f"varlatch.rrcleanup{i}", {"icon": "", "label": "Clean up remote renewal" + on,
                 "description": "Finishing sign-out when the server is reachable",
                 "action": helper("renewal-cleanup")}))
-        if s.get("expired") is not True and not (not disabled and run and run.get("kind") == "enable"):
-            if disabled:
-                entries.append((f"varlatch.rrswitch{i}", {"icon": "",
-                    "label": "Remote renewal: off" + on,
-                    "description": "Turned off for this session. Sign in again to turn it on.",
-                    "action": helper("login", s["server"])}))
-            else:
-                enrolled = rr.get("enrolled") is True
-                entries.append((f"varlatch.rrswitch{i}", {"icon": "",
-                    "label": "Remote renewal: " + ("on" if enrolled else "off") + on,
-                    "description": "Renew this session from your phone" if not enrolled else "Turn it off for this session",
-                    "action": helper("renewal-disable" if enrolled else "renewal-enable", s["server"])}))
+        if disabled:
+            entries.append((f"varlatch.rrswitch{i}", {"icon": "",
+                "label": "Remote renewal: off" + on,
+                "description": "Turned off for this session. Sign in again to turn it on.",
+                "action": helper("login", s["server"])}))
+        elif s.get("expired") is not True and not (run and run.get("kind") == "enable"):
+            enrolled = rr.get("enrolled") is True
+            entries.append((f"varlatch.rrswitch{i}", {"icon": "",
+                "label": "Remote renewal: " + ("on" if enrolled else "off") + on,
+                "description": "Renew this session from your phone" if not enrolled else "Turn it off for this session",
+                "action": helper("renewal-disable" if enrolled else "renewal-enable", s["server"])}))
 if servers:
     if len(servers) == 1:
         # Always name the server: the store may hold hidden (localhost)
