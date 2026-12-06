@@ -902,6 +902,14 @@ jq -n --arg home "$T" '{version: 1, installations: [{install: "chrome", profiles
 check "odd pictures and colors are left out" \
   "jq -e '[.installations[0].profiles[] | has(\"avatar\")] == [false, false, false, false] and [.installations[0].profiles[] | .color] == [null, null, null, \"#abcdef\"]' '$B' >/dev/null" "$(cat "$B")"
 rm -f "$T/browser-list.json"
+EPIC="$T/.config/microsoft-edge/Default/Edge Profile Picture.png"
+mkdir -p "$(dirname "$EPIC")"; printf '\x89PNG\r\n\x1a\n' > "$EPIC"
+jq -n --arg pic "$EPIC" '{version: 1, installations: [{install: "edge", profiles: [
+    {directory: "Default", localName: "e", avatar: $pic}]}]}' > "$T/browser-list.json"
+"$H" browser-info
+check "Edge's picture name is kept and passes the load check" \
+  "jq -e --arg pic \"\$EPIC\" '.installations[0].profiles[0].avatar == \$pic' '$B' >/dev/null && \"\$H\" avatar-check | jq -e --arg pic \"\$EPIC\" '. == {(\$pic): true}' >/dev/null" "$(cat "$B"; "$H" avatar-check)"
+rm -f "$T/browser-list.json"
 REAL_JQ=$(command -v jq)
 printf '#!/bin/sh\nprintf "%%s\\n" "jq $*" >> "$HOME/argv.log"\nexec "%s" "$@"\n' "$REAL_JQ" > "$T/stub/jq"; chmod +x "$T/stub/jq"
 jq -n '[{install: "chrome", directory: "Profile 9"}]' > "$HID"

@@ -595,7 +595,7 @@ browser_refresh() {
     def choice: if type == "object" and (.source | type) == "string" and (.install | type) == "string"
       then {source, install} + (if (.profile | type) == "string" then {profile} else {} end) + {app: (.app == true)}
       else null end;
-    def picture: if type == "string" and startswith("/") and endswith("/Google Profile Picture.png")
+    def picture: if type == "string" and startswith("/") and (endswith("/Google Profile Picture.png") or endswith("/Edge Profile Picture.png"))
         and (explode | any(. < 32 or . == 127) | not) and length <= 4096 then . else empty end;
     {key: $k, version: $v, capable: true,
      installations: [($list.installations // [])[]? | select((.install | type) == "string" and (.install | test("^[a-z]{1,32}$")))
@@ -1258,12 +1258,13 @@ case "${1:-}" in
   avatar-check)
     # The panel's load check, run just before it loads profile pictures: of
     # the picture paths in $BROWSER_FILE, the ones whose file name is exactly
-    # `Google Profile Picture.png` and that are, by lstat, a regular file
+    # `Google Profile Picture.png` or Edge's `Edge Profile Picture.png` and
+    # that are, by lstat, a regular file
     # (not a symlink) of at most 1 MiB. Prints {"<path>": true, ...} for the
     # panel only; never to a log, a file or a notice.
     python3 - "$BROWSER_FILE" <<'PY'
 import json, os, stat, sys
-NAME = "Google Profile Picture.png"
+NAMES = ("Google Profile Picture.png", "Edge Profile Picture.png")
 try:
     with open(sys.argv[1], encoding="utf-8") as f:
         doc = json.load(f)
@@ -1275,7 +1276,7 @@ for i in installs if isinstance(installs, list) else []:
     profiles = i.get("profiles") if isinstance(i, dict) else None
     for p in profiles if isinstance(profiles, list) else []:
         a = p.get("avatar") if isinstance(p, dict) else None
-        if not isinstance(a, str) or not os.path.isabs(a) or os.path.basename(a) != NAME:
+        if not isinstance(a, str) or not os.path.isabs(a) or os.path.basename(a) not in NAMES:
             continue
         try:
             st = os.lstat(a)
