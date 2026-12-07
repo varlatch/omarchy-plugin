@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.7.1 (2026-12-07)
+
+Needs Varlatch CLI 0.59.0 or newer for the turned-off state, `--cancel` outcomes and Edge pictures.
 
 - **Remote renewal turned off stays off for the session.** When `varlatch
   status --json` reports `remoteRenewal.disabled` (or the CLI refuses with
