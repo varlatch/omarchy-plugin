@@ -1334,12 +1334,14 @@ check "renewal-poll when per-server lock is busy: does not run whoami and does n
   "! calls | grep -q 'cli whoami' && jq -e '.servers[\"https://vl.example.com\"] | has(\"pollStartedAtMs\") | not' '$R' >/dev/null" "$(calls; cat "$R")"
 # Poll crossing the expiry boundary: started BEFORE expiresAt, returns pending AFTER expiresAt.
 # Must record START time (< exp_ms), not completion time (> exp_ms).
-exp_sec=$(($(date +%s) + 1))
+# Leave >=1s of sub-second headroom before exp_sec so setup + process launch cannot
+# cross the boundary before renewal-poll stamps pollStartedAtMs.
+exp_sec=$(($(date +%s) + 2))
 exp_iso=$(date -u -d "@$exp_sec" +%Y-%m-%dT%H:%M:%SZ)
 exp_ms=$((exp_sec * 1000))
 rr_status false true "$(jq -c --arg e "$exp_iso" '.pending = {requestedAt: "2026-12-06T00:00:00Z", expiresAt: $e, url: "https://vl.example.com/me/renewals/rr_1"}' <<<"$RR_ON")"
 jq 'del(.servers["https://vl.example.com"].pollStartedAtMs)' "$R" > "$R.new" && mv "$R.new" "$R"
-FAKE_WHOAMI_SLEEP=2 FAKE_WHOAMI=pending "$H" renewal-poll "$SRV"
+FAKE_WHOAMI_SLEEP=3 FAKE_WHOAMI=pending "$H" renewal-poll "$SRV"
 now_after_ms=$(($(date +%s) * 1000))
 poll_started_val=$(jq -r '.servers["https://vl.example.com"].pollStartedAtMs // 0' "$R")
 check "poll crossing expiry boundary stamps START time (< expiresAt), not completion time" \
