@@ -451,8 +451,12 @@ BarWidget {
 
   function checkPluginUpdate() { if (!pluginProc.running) pluginProc.running = true }
   function restartShell() { Quickshell.execDetached(["omarchy", "restart", "shell"]) }
-  function syncMenuArgs() {
-    return [menuHelper, "sync-menu"].concat(pluginUpdated ? ["--restart", installedVersion || "update"] : [])
+  function syncMenuArgs(observed) {
+    var args = [menuHelper, "sync-menu"]
+    // A terminal logout can happen before the helper reads status again.
+    if (observed && observed.length)
+      args.push("--seen", JSON.stringify(observed.map(function (s) { return s.server })))
+    return args.concat(pluginUpdated ? ["--restart", installedVersion || "update"] : [])
   }
 
   Process {
@@ -600,7 +604,7 @@ BarWidget {
     considerRenewals(list, now, root.statusStartedMs)
     // Keep the omarchy-menu submenu in step with session state (it no-ops
     // and skips the menu refresh when nothing changed).
-    Quickshell.execDetached(root.syncMenuArgs())
+    Quickshell.execDetached(root.syncMenuArgs(list))
   }
 
   readonly property string menuHelper:
@@ -655,8 +659,16 @@ BarWidget {
     onLoadFailed: root.pendingLogin = null
   }
 
-  // Servers seen before (the helper remembers them across logouts), so
-  // "log in" has a target after a full logout.
+  // Keep remembered addresses out of the session list used for expiry,
+  // verification, notifications and remote renewal.
+  function loggedOutServers(known) {
+    var current = servers.map(function (s) { return s.server })
+    return known.filter(function (u, i) {
+      return typeof u === "string" && u !== "" && known.indexOf(u) === i
+        && current.indexOf(u) < 0 && (root.showLocalhost || !root.isLocalhost(u))
+    })
+  }
+  readonly property var loggedOut: loggedOutServers(rememberedServers)
   property var rememberedServers: []
   FileView {
     id: serversFile

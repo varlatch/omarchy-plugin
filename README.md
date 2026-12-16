@@ -23,7 +23,7 @@
 omarchy plugin add https://github.com/varlatch/omarchy-plugin.git --enable
 ```
 
-Everything it shows comes from `varlatch status --json`; see [Install](#install).
+For session status, the widget runs `varlatch status --json`. See [Install](#install).
 
 ## What it shows
 
@@ -45,9 +45,15 @@ that server's dashboard too. Above the rows, **verify** checks every stored
 credential and **dashboard** opens your server (with one server); below
 them, **add server** signs in to one more. A middle click opens
 the **Varlatch** submenu of the Omarchy menu, which SUPER+SPACE also finds.
-The widget keeps that submenu in step with your sessions. After a full
-sign-out, "Log in" still targets the last server you used, remembered in
-`~/.local/state/varlatch-omarchy/servers.json`.
+The widget keeps that submenu in step with your sessions.
+
+After logout, including from the terminal, the panel keeps a dimmed row
+for each server it has seen. Choose **log in**, **other device** when
+supported, or **forget** to remove the address. These actions also appear
+in the Omarchy menu. The widget saves addresses in
+`~/.local/state/varlatch-omarchy/servers.json` across restarts, even
+after the last logout. Remembered rows follow the localhost setting and
+do not affect the icon or trigger expiry alerts.
 
 ## First run
 

@@ -248,6 +248,34 @@ jq -n --arg e "$(date -u -d '+90 minutes' +%Y-%m-%dT%H:%M:%SZ)" '{version: 1, re
   name: null, issuedAt: "2026-10-07T06:00:00Z", expiresAt: $e, expired: false, expiring: false}]}' > "$T/status.json"
 "$H" sync-menu
 check "menu counts down in whole hours" "menu_has '.[\"varlatch.session0\"].description == \"Logged in, 1h left\"'" "$(cat "$MENU")"
+check "partial logout keeps browser and device login for the missing server" \
+  "menu_has '(.[\"varlatch.login\"].action | endswith(\"login https://two.example.com\")) and (.[\"varlatch.device\"].action | endswith(\"login-device https://two.example.com\")) and has(\"varlatch.renew0\") and (has(\"varlatch.logout1\") | not)'"
+echo '{"servers":[]}' > "$T/status.json"
+"$H" sync-menu
+check "full logout keeps both targets without session actions" \
+  "menu_has 'has(\"varlatch.login\") and has(\"varlatch.login1\") and (has(\"varlatch.verify\") or has(\"varlatch.web\") or has(\"varlatch.renew0\") | not)'"
+"$H" forget https://two.example.com
+"$H" sync-menu
+check "forget survives the next sync" \
+  "jq -e '. == [\"https://vl.example.com\"]' '$S/servers.json' && ! grep -q two.example.com '$MENU'"
+"$H" sync-menu --seen '["https://brief.example.com"]'
+check "a logout between widget and menu reads keeps the observed server" \
+  "grep -q brief.example.com '$MENU'"
+"$H" forget https://brief.example.com
+widget '{"showLocalhost":"on"}'
+session http://localhost:8080 false
+"$H" sync-menu
+widget '{}'
+session https://vl.example.com false
+"$H" sync-menu
+check "login restores the session and hides remembered localhost" \
+  "menu_has 'has(\"varlatch.renew0\") and (has(\"varlatch.login\") | not)' && ! grep -q localhost '$MENU'"
+widget '{"showLocalhost":"on"}'
+"$H" sync-menu
+check "showing localhost again restores its login" \
+  "menu_has '.[\"varlatch.login\"].action | endswith(\"login http://localhost:8080\")'"
+widget '{}'
+"$H" sync-menu
 touch -d '2000-01-01' "$S/servers.json"; "$H" sync-menu
 check "same servers leave servers.json alone" "[ \"\$(stat -c %Y '$S/servers.json')\" = \"\$(date -d 2000-01-01 +%s)\" ]"
 printf '{\n  "mine": {"label": "x"},\n}\n' > "$MENU"

@@ -461,8 +461,8 @@ Panel {
     root.close()
   }
 
-  readonly property var expiredServers: servers.filter(function (s) { return s.expired === true })
-  readonly property bool loginUseful: servers.length === 0 || expiredServers.length > 0
+  readonly property var loggedOut: cliUsable && hostWidget ? hostWidget.loggedOut : []
+  readonly property bool hasRows: servers.length > 0 || loggedOut.length > 0
 
   readonly property bool cliMissing: hostWidget ? hostWidget.cliMissing : false
   readonly property bool cliUsable: sessionState !== "unavailable" && sessionState !== "unsupported"
@@ -1599,9 +1599,45 @@ Panel {
           }
         }
 
+        Repeater {
+          model: root.loggedOut
+          delegate: Column {
+            id: loggedOutRow
+            required property string modelData
+            width: mainColumn.width
+            spacing: Style.space(4)
+            Text {
+              width: parent.width
+              text: root.shortHost(loggedOutRow.modelData) + " · Logged out"
+              elide: Text.ElideRight
+              color: root.dim
+              font.family: root.fontFamily
+              font.pixelSize: Style.font.body
+            }
+            Row {
+              spacing: Style.space(6)
+              Chip {
+                label: "log in"
+                visible: root.pendingLogin === null
+                onClicked: root.startBrowserLogin(loggedOutRow.modelData)
+              }
+              Chip {
+                label: "other device"
+                visible: root.pendingLogin === null && !!root.hostWidget && root.hostWidget.deviceSignIn
+                onClicked: root.act(["login-device", loggedOutRow.modelData])
+              }
+              Chip {
+                label: "forget"
+                visible: root.pendingLogin === null
+                onClicked: root.act(["forget", loggedOutRow.modelData])
+              }
+            }
+          }
+        }
+
         // ---- Another server, below the sessions.
         Item {
-          visible: root.servers.length > 0 && !root.connectShown && root.pendingLogin === null
+          visible: root.hasRows && !root.connectShown && root.pendingLogin === null
           width: parent.width
           height: addServer.implicitHeight
           Chip {
@@ -1614,7 +1650,7 @@ Panel {
 
         // ---- No sessions: install or update the CLI, or log in again.
         Column {
-          visible: root.servers.length === 0 && root.pendingLogin === null && !root.connectShown
+          visible: !root.hasRows && root.pendingLogin === null && !root.connectShown
           width: parent.width
           spacing: Style.space(8)
           Text {
@@ -1679,7 +1715,7 @@ Panel {
 
           Text {
             width: parent.width
-            text: root.servers.length > 0 ? "Connect another server" : "Connect to your Varlatch server"
+            text: root.hasRows ? "Connect another server" : "Connect to your Varlatch server"
             color: root.fg
             font.family: root.fontFamily
             font.pixelSize: Style.font.body

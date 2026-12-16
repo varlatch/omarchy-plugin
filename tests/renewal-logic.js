@@ -37,7 +37,7 @@ function widget(capable, info) {
   };
   ctx.root = ctx;
   vm.createContext(ctx);
-  vm.runInContext(["classify", "shortHost", "remainingText", "renewalFields", "renewalOf", "requestIdOf", "waitEndedOf", "actionInFlight", "seenPendingOf", "considerRenewals", "mergeProbeResults", "parse"].map((n) => fn("BarWidget.qml", n)).join("\n"), ctx);
+  vm.runInContext(["loggedOutServers", "classify", "shortHost", "remainingText", "renewalFields", "renewalOf", "requestIdOf", "waitEndedOf", "actionInFlight", "seenPendingOf", "considerRenewals", "mergeProbeResults", "parse"].map((n) => fn("BarWidget.qml", n)).join("\n"), ctx);
   return ctx;
 }
 const NOW = Date.parse("2026-12-06T12:00:00Z");
@@ -49,6 +49,18 @@ function server(over, rr) {
 const ON = { enrolled: true };
 
 let w = widget(true);
+const stored = ["https://one.example.com", "https://two.example.com", "http://localhost:8080"];
+w.notifyExpiry = true;
+w.parse(JSON.stringify({ servers: [{ server: stored[0], expired: false }] }), NOW, false);
+check("only missing visible servers are dimmed alongside a healthy session",
+  w.sessionState === "ok" && w.loggedOutServers(stored).join() === stored[1]);
+w.parse('{"servers":[]}', NOW + 1, false);
+check("remembered rows do not count as sessions or send notifications",
+  w.sessionState === "none" && w.loggedOutServers(stored).length === 2 &&
+  w.calls.every(call => call === "sync-menu"));
+w.showLocalhost = true;
+check("remembered localhost follows the setting", w.loggedOutServers(stored).length === 3);
+w = widget(true);
 check("a missing remoteRenewal means the defaults",
   JSON.stringify(w.renewalFields(undefined)) === JSON.stringify({ enrolled: false, disabled: false, pending: null, lastOutcome: null, retryAfter: null, chainEndPending: false }));
 check("empty lastOutcome in status normalizes to null",
