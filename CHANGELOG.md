@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.0 (2026-12-16)
 
 - Logged-out servers stay in the panel and menu across restarts. Log in
   again or forget an address without affecting your other sessions.
