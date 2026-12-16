@@ -65,6 +65,12 @@ BarWidget {
   // tick) re-runs once the current process exits, so the widget never sits
   // on output from a stale command.
   property bool _refreshQueued: false
+  // Order reads independently of the clock. Verify and a refresh can
+  // start in the same millisecond and complete in either order.
+  property int _nextRead: 0
+  property int _statusRead: 0
+  property int _verifyRead: 0
+  property int _appliedRead: 0
   property double _statusStartedMs: 0
   property double _verifyStartedMs: 0
   property double statusStartedMs: 0
@@ -76,6 +82,7 @@ BarWidget {
     // Likewise a remote renewal step whose process is gone.
     if (renewalRunning()) Quickshell.execDetached([menuHelper, "renewal-check"])
     if (statusProc.running) { _refreshQueued = true; return }
+    _statusRead = ++_nextRead
     _statusStartedMs = Date.now()
     statusProc.running = true
   }
@@ -451,8 +458,13 @@ BarWidget {
 
   function checkPluginUpdate() { if (!pluginProc.running) pluginProc.running = true }
   function restartShell() { Quickshell.execDetached(["omarchy", "restart", "shell"]) }
-  function syncMenuArgs() {
-    return [menuHelper, "sync-menu"].concat(pluginUpdated ? ["--restart", installedVersion || "update"] : [])
+  function syncMenuArgs(observed) {
+    var args = [menuHelper, "sync-menu"]
+    // A terminal logout can happen before the helper reads status again.
+    if (observed && observed.length)
+      args.push("--seen", JSON.stringify(observed.map(function (s) { return s.server })),
+        "--seen-at", String(root.statusStartedMs))
+    return args.concat(pluginUpdated ? ["--restart", installedVersion || "update"] : [])
   }
 
   Process {
@@ -546,25 +558,31 @@ BarWidget {
     return out
   }
 
-  function parse(stdout, startedMs, isProbe) {
+  function parse(stdout, startedMs, isProbe, sequence) {
     var doc
-    try { doc = JSON.parse(stdout) } catch (e) {
+    try { doc = JSON.parse(stdout) } catch (e) {}
+    if (!doc || !Array.isArray(doc.servers) || !doc.servers.every(function (s) {
+      return s && typeof s.server === "string" && s.server !== ""
+    })) {
       if (isProbe) {
         root.verifyError = "unparseable verify output"
-      } else {
+      } else if (sequence >= root._appliedRead) {
+        root._appliedRead = sequence
+        root.servers = []
         root.sessionState = "unavailable"
         root.errorDetail = "unparseable status output"
+        Quickshell.execDetached(root.syncMenuArgs())
       }
       return
     }
-    if (startedMs > 0 && startedMs < root.statusStartedMs) {
+    if (sequence < root._appliedRead) {
       if (isProbe) {
-        root.servers = mergeProbeResults(root.servers, doc.servers || [])
+        root.servers = mergeProbeResults(root.servers, doc.servers)
       }
       return
     }
     var now = Date.now()
-    var list = (doc.servers || []).filter(function (s) {
+    var list = doc.servers.filter(function (s) {
       return root.showLocalhost || !root.isLocalhost(s.server)
     })
     var worst = list.length === 0 ? "none" : "ok"
@@ -592,6 +610,7 @@ BarWidget {
       // server+credential rows when a newer offline refresh completes after it.
       list = mergeProbeResults(list, root.servers || [])
     }
+    root._appliedRead = sequence
     root._notified = notified
     root.statusStartedMs = startedMs > 0 ? startedMs : now
     root.servers = list
@@ -600,7 +619,7 @@ BarWidget {
     considerRenewals(list, now, root.statusStartedMs)
     // Keep the omarchy-menu submenu in step with session state (it no-ops
     // and skips the menu refresh when nothing changed).
-    Quickshell.execDetached(root.syncMenuArgs())
+    Quickshell.execDetached(root.syncMenuArgs(list))
   }
 
   readonly property string menuHelper:
@@ -614,6 +633,7 @@ BarWidget {
     if (verifyProc.running) return
     verifying = true
     verifyError = ""
+    _verifyRead = ++_nextRead
     _verifyStartedMs = Date.now()
     verifyProc.running = true
   }
@@ -629,7 +649,7 @@ BarWidget {
       if (exitCode === 0) {
         // The probe payload is a full status document whose servers carry
         // `probe` results (and freshly backfilled expiry metadata).
-        root.parse(String(verifyStdout.text || ""), root._verifyStartedMs, true)
+        root.parse(String(verifyStdout.text || ""), root._verifyStartedMs, true, root._verifyRead)
       } else {
         root.verifyError = String(verifyStderr.text || "").trim() || "verify failed"
       }
@@ -655,8 +675,16 @@ BarWidget {
     onLoadFailed: root.pendingLogin = null
   }
 
-  // Servers seen before (the helper remembers them across logouts), so
-  // "log in" has a target after a full logout.
+  // Keep remembered addresses out of the session list used for expiry,
+  // verification, notifications and remote renewal.
+  function loggedOutServers(known) {
+    var current = servers.map(function (s) { return s.server })
+    return known.filter(function (u, i) {
+      return typeof u === "string" && u !== "" && known.indexOf(u) === i
+        && current.indexOf(u) < 0 && (root.showLocalhost || !root.isLocalhost(u))
+    })
+  }
+  readonly property var loggedOut: loggedOutServers(rememberedServers)
   property var rememberedServers: []
   FileView {
     id: serversFile
@@ -693,11 +721,13 @@ BarWidget {
     onExited: function (exitCode) {
       var out = String(statusStdout.text || "")
       var err = String(statusStderr.text || "")
+      if (root._refreshQueued) { root._refreshQueued = false; Qt.callLater(root.refresh) }
+      if (root._statusRead < root._appliedRead) return
       if (exitCode === 0) {
-        root.parse(out, root._statusStartedMs, false)
-        if (root._refreshQueued) { root._refreshQueued = false; Qt.callLater(root.refresh) }
+        root.parse(out, root._statusStartedMs, false, root._statusRead)
         return
       }
+      root._appliedRead = root._statusRead
       root.servers = []
       if ((out + err).indexOf("Usage:") >= 0) {
         // The CLI resolved but predates the `status` command.
@@ -709,7 +739,6 @@ BarWidget {
       }
       // The menu offers installing the CLI while it is missing.
       Quickshell.execDetached(root.syncMenuArgs())
-      if (root._refreshQueued) { root._refreshQueued = false; Qt.callLater(root.refresh) }
     }
   }
 
