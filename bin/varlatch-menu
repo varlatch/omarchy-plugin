@@ -2172,10 +2172,14 @@ PY
     forget=""
     if [ "$1" = forget ]; then forget="${2:?server}"; fi
     export VARLATCH_FORGET="$forget"
-    export VARLATCH_SEEN='[]'
+    export VARLATCH_SEEN='[]' VARLATCH_SEEN_AT=0
     if [ "$1" = sync-menu ] && [ "${2:-}" = --seen ]; then
       VARLATCH_SEEN=${3:?addresses}
       shift 2
+      if [ "${2:-}" = --seen-at ]; then
+        VARLATCH_SEEN_AT=${3:?poll start in milliseconds}
+        shift 2
+      fi
     fi
     # `--restart <version>`: the widget saw newer plugin code on disk.
     restart_version=""
@@ -2186,12 +2190,21 @@ PY
     # file; we only rewrite (and refresh) when the content actually changed.
     # The widget runs this after every status poll, so runs can overlap: one
     # at a time, or two would interleave their writes to the menu file.
+    if [ -n "$forget" ]; then
+      # Panel actions run detached, so the exit code alone is invisible.
+      trap 'notify "Could not forget the server. Try again."' ERR
+    fi
     mkdir -p "$STATE_DIR"
     exec 9>"$STATE_DIR/sync-menu.lock"
-    flock -w 30 9 || exit 0
+    if [ -n "$forget" ]; then
+      flock -w 30 9
+    else
+      flock -w 30 9 || exit 0
+    fi
     VARLATCH_RESTART_VERSION="$restart_version" VARLATCH_MENU_CMD="$(json_args "${CLI[@]}")" VARLATCH_SHOW_LOCALHOST="$(show_localhost && echo on || echo off)" python3 - <<'PY'
 import json, os, re, shlex, subprocess, sys, tempfile
 from datetime import datetime, timezone
+from pathlib import Path
 
 def write_atomic(path, text):
     # The shell watches these files and reads them the moment they change,
@@ -2228,16 +2241,22 @@ def helper(*args):
 cmd = json.loads(os.environ["VARLATCH_MENU_CMD"])
 
 cli_missing = False
+status_ok = False
+servers = []
 try:
     # A login shell for your PATH; the command is its arguments, never shell text.
     out = subprocess.run(["bash", "-lc", 'exec "$@"', "varlatch", *cmd, "status", "--json"],
                          capture_output=True, text=True, timeout=15)
     # 127: the shell found no such command.
     cli_missing = out.returncode == 127
-    doc = json.loads(out.stdout) if out.returncode == 0 else {"servers": []}
-except Exception:
-    doc = {"servers": []}
-servers = doc.get("servers") or []
+    if out.returncode == 0:
+        rows = json.loads(out.stdout)["servers"]
+        if isinstance(rows, list) and all(isinstance(s, dict) and isinstance(s.get("server"), str)
+                                          and s["server"] for s in rows):
+            servers = rows
+            status_ok = True
+except (OSError, subprocess.TimeoutExpired, ValueError, KeyError, TypeError):
+    pass
 
 state_file = os.path.join(home, ".local/state/varlatch-omarchy/servers.json")
 def not_local(u): return not re.match(r"^[a-z]+://(localhost|127\.)", str(u))
@@ -2246,21 +2265,32 @@ if os.environ.get("VARLATCH_SHOW_LOCALHOST") != "on":
 
 # Merge under the menu lock. A current session always wins, even if a
 # stale menu offered Forget. Filtering must not erase hidden addresses.
-try:
-    previous = json.load(open(state_file, encoding="utf-8"))
-except (OSError, ValueError):
-    previous = []
-known = json.loads(os.environ["VARLATCH_SEEN"]) + (previous if isinstance(previous, list) else [])
-current = [s["server"] for s in servers]
 forget = os.environ.get("VARLATCH_FORGET")
-remembered = list(dict.fromkeys(current + [
-    u for u in known if isinstance(u, str) and u and u != forget
-]))
-if remembered != previous:
-    write_atomic(state_file, json.dumps(remembered))
-logged_out = [u for u in remembered if u not in current
-              and (os.environ.get("VARLATCH_SHOW_LOCALHOST") == "on" or not_local(u))]
-logged_out.sort(key=lambda u: 0 if not_local(u) else 1)
+logged_out = []
+if status_ok:
+    try:
+        previous = json.load(open(state_file, encoding="utf-8"))
+    except (OSError, ValueError):
+        previous = []
+    current = [s["server"] for s in servers]
+    # A detached sync may not acquire the lock until after Forget. Only
+    # accept observations from polls started since then. Keep no record
+    # of the forgotten address, and always trust the fresh status above.
+    barrier = Path(state_file).with_name("last-forget")
+    seen = json.loads(os.environ["VARLATCH_SEEN"])
+    if seen and barrier.exists() and int(os.environ["VARLATCH_SEEN_AT"]) <= barrier.stat().st_mtime_ns // 1_000_000:
+        seen = []
+    known = seen + (previous if isinstance(previous, list) else [])
+    remembered = list(dict.fromkeys(current + [
+        u for u in known if isinstance(u, str) and u and u != forget
+    ]))
+    if forget and forget not in current:
+        barrier.touch()
+    if remembered != previous:
+        write_atomic(state_file, json.dumps(remembered))
+    logged_out = [u for u in remembered if u not in current
+                  and (os.environ.get("VARLATCH_SHOW_LOCALHOST") == "on" or not_local(u))]
+    logged_out.sort(key=lambda u: 0 if not_local(u) else 1)
 
 def host(url):
     return re.sub(r"/.*$", "", re.sub(r"^[a-z]+://", "", str(url)))
@@ -2303,6 +2333,8 @@ live = [s for s in servers if s.get("expired") is not True]
 
 if cli_missing:
     root_desc = "CLI not installed"
+elif not status_ok:
+    root_desc = "Status unavailable"
 elif not servers:
     root_desc = "Not logged in"
 elif len(servers) == 1:
@@ -2324,7 +2356,7 @@ if cli_missing:
     entries.append(("varlatch.install", {"icon": "\uf019", "label": "Install the CLI",
         "description": "Download the release CLI, checked against its checksums",
         "action": "omarchy-launch-floating-terminal-with-presentation " + shlex.quote(helper("install-cli"))}))
-else:
+elif status_ok:
     targets = [s["server"] for s in expired] + logged_out
     if not servers and not targets and os.environ.get("VARLATCH_SERVER"):
         targets.append(os.environ["VARLATCH_SERVER"])
@@ -2624,15 +2656,16 @@ else:
     new = with_block(raw)
     if new is None:
         sys.exit(f"varlatch-menu: {menu_path} is not a JSONC object; menu entries not added.")
-if new == raw:
-    sys.exit(0)
-write_atomic(menu_path, new)
-subprocess.run(["omarchy", "menu", "refresh"], capture_output=True)
+if new != raw:
+    write_atomic(menu_path, new)
+    subprocess.run(["omarchy", "menu", "refresh"], capture_output=True)
+if forget and (not status_ok or forget in current):
+    sys.exit(1)
 PY
     ;;
 
   *)
-    echo "Usage: varlatch-menu <has-credentials|status-notify|verify|notify-session <server> <state> <message>|login [server]|login-open [--system]|login-device [server]|login-cancel|login-check|logout [server]|forget <server>|web [server]|open-notes <version>|browser-info|browser-choose (--server <url>|--default) <choice>|browser-app (--server <url>|--default) <on|off>|browser-hide <install> <directory>|browser-unhide <install> <directory>|avatar-check|renew-remote <server> [--auto|--resume]|renew-cancel <server>|renewal-enable <server>|renewal-stop <server>|renewal-disable <server>|renewal-cleanup|renewal-open <server>|renewal-check|renewal-poll <server>|refresh|plugin-info|notify-plugin-update <version>|sync-menu [--seen <addresses>] [--restart <version>]|version-info [--force|--max-age <s>]|notify-update <current> <latest> <install>|upgrade-cli [version]|install-cli>" >&2
+    echo "Usage: varlatch-menu <has-credentials|status-notify|verify|notify-session <server> <state> <message>|login [server]|login-open [--system]|login-device [server]|login-cancel|login-check|logout [server]|forget <server>|web [server]|open-notes <version>|browser-info|browser-choose (--server <url>|--default) <choice>|browser-app (--server <url>|--default) <on|off>|browser-hide <install> <directory>|browser-unhide <install> <directory>|avatar-check|renew-remote <server> [--auto|--resume]|renew-cancel <server>|renewal-enable <server>|renewal-stop <server>|renewal-disable <server>|renewal-cleanup|renewal-open <server>|renewal-check|renewal-poll <server>|refresh|plugin-info|notify-plugin-update <version>|sync-menu [--seen <addresses> [--seen-at <ms>]] [--restart <version>]|version-info [--force|--max-age <s>]|notify-update <current> <latest> <install>|upgrade-cli [version]|install-cli>" >&2
     exit 1
     ;;
 esac

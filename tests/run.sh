@@ -258,7 +258,7 @@ check "full logout keeps both targets without session actions" \
 "$H" sync-menu
 check "forget survives the next sync" \
   "jq -e '. == [\"https://vl.example.com\"]' '$S/servers.json' && ! grep -q two.example.com '$MENU'"
-"$H" sync-menu --seen '["https://brief.example.com"]'
+"$H" sync-menu --seen '["https://brief.example.com"]' --seen-at "$(date +%s%3N)"
 check "a logout between widget and menu reads keeps the observed server" \
   "grep -q brief.example.com '$MENU'"
 "$H" forget https://brief.example.com
@@ -286,6 +286,53 @@ check "no temporary menu file is left" "[ -z \"\$(find '$T/.config/omarchy/exten
 mkdir -p "$T/dotfiles"; mv "$MENU" "$T/dotfiles/omarchy-menu.jsonc"; ln -s "$T/dotfiles/omarchy-menu.jsonc" "$MENU"
 session https://vl.example.com true; "$H" sync-menu
 check "a symlinked menu file stays a symlink" "[ -L '$MENU' ] && menu_has 'has(\"mine\") and has(\"varlatch.login\")'"
+
+# --------------------------------------------------------------------------
+section "menu read failures and queued syncs"
+new_home
+session https://vl.example.com false
+"$H" sync-menu
+cp "$S/servers.json" "$T/before.json"
+for failure in exit empty malformed incomplete timeout; do
+  fail="" delay=0
+  case "$failure" in
+    exit) fail=1 ;;
+    empty) : > "$T/status.json" ;;
+    malformed) echo '{' > "$T/status.json" ;;
+    incomplete) echo '{}' > "$T/status.json" ;;
+    timeout) echo '{"servers":[]}' > "$T/status.json"; delay=20 ;;
+  esac
+  touch -d '2000-01-01' "$S/servers.json"
+  FAKE_STATUS_FAIL="$fail" FAKE_STATUS_SLEEP="$delay" "$H" sync-menu --seen '["https://live.example.com"]'
+  check "$failure reading status hides login and Forget and leaves memory untouched" \
+    "menu_has '.varlatch.description == \"Status unavailable\" and ([keys[] | select(test(\"^varlatch[.](forget|login|device|connect)\"))] | length == 0)' &&
+     cmp -s '$T/before.json' '$S/servers.json' && [ \"\$(stat -c %Y '$S/servers.json')\" = \"\$(date -d 2000-01-01 +%s)\" ]"
+done
+echo '{"servers":[]}' > "$T/status.json"
+"$H" forget https://vl.example.com
+"$H" sync-menu --seen '["https://vl.example.com"]' --seen-at 1
+check "a sync from before Forget cannot restore the address" \
+  "jq -e '. == []' '$S/servers.json' && ! grep -q vl.example.com '$MENU'"
+session https://vl.example.com false
+"$H" sync-menu
+: > "$T/calls.log"
+"$H" forget https://vl.example.com && rc=0 || rc=$?
+check "a stale Forget reports failure and keeps the new session" \
+  "[ $rc -ne 0 ] && calls | grep -q 'notify-send .*Could not forget' && menu_has 'has(\"varlatch.session0\")'"
+echo '{"servers":[]}' > "$T/status.json"
+"$H" sync-menu
+check "signing in again restores the forgotten address" \
+  "menu_has '.[\"varlatch.forget\"].action | endswith(\"forget https://vl.example.com\")'"
+: > "$T/calls.log"
+FAKE_STATUS_FAIL=1 "$H" forget https://vl.example.com && rc=0 || rc=$?
+check "Forget visibly fails when it cannot read status" \
+  "[ $rc -ne 0 ] && calls | grep -q 'notify-send .*Could not forget' && cmp -s '$T/before.json' '$S/servers.json'"
+printf '#!/bin/sh\nexit 1\n' > "$T/stub/flock"
+chmod +x "$T/stub/flock"
+: > "$T/calls.log"
+"$H" forget https://vl.example.com && rc=0 || rc=$?
+check "Forget visibly fails when it cannot acquire the lock" \
+  "[ $rc -ne 0 ] && calls | grep -q 'notify-send .*Could not forget' && cmp -s '$T/before.json' '$S/servers.json'"
 
 # --------------------------------------------------------------------------
 section "verify (status --probe)"

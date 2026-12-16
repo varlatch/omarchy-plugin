@@ -28,16 +28,16 @@ function widget(capable, info) {
   const calls = [];
   const ctx = {
     remoteRenewalCapable: capable, menuHelper: "H", renewalInfo: info || null,
-    statusStartedMs: 0, showLocalhost: false, notifyExpiry: false,
+    statusStartedMs: 0, _appliedRead: 0, showLocalhost: false, notifyExpiry: false,
     servers: [], sessionState: "unavailable", errorDetail: "", verifyError: "",
     _notified: {}, _renewSeen: {}, _renewAsked: {}, _pendingPoll: {}, _seenPending: {}, calls,
     isLocalhost: (u) => /^[a-z]+:\/\/(localhost|127\.)/.test(String(u || "")),
-    syncMenuArgs: () => ["H", "sync-menu"],
+    pluginUpdated: false,
     Quickshell: { execDetached: (argv) => calls.push(argv.slice(1).join(" ")) },
   };
   ctx.root = ctx;
   vm.createContext(ctx);
-  vm.runInContext(["loggedOutServers", "classify", "shortHost", "remainingText", "renewalFields", "renewalOf", "requestIdOf", "waitEndedOf", "actionInFlight", "seenPendingOf", "considerRenewals", "mergeProbeResults", "parse"].map((n) => fn("BarWidget.qml", n)).join("\n"), ctx);
+  vm.runInContext(["syncMenuArgs", "loggedOutServers", "classify", "shortHost", "remainingText", "renewalFields", "renewalOf", "requestIdOf", "waitEndedOf", "actionInFlight", "seenPendingOf", "considerRenewals", "mergeProbeResults", "parse"].map((n) => fn("BarWidget.qml", n)).join("\n"), ctx);
   return ctx;
 }
 const NOW = Date.parse("2026-12-06T12:00:00Z");
@@ -51,13 +51,15 @@ const ON = { enrolled: true };
 let w = widget(true);
 const stored = ["https://one.example.com", "https://two.example.com", "http://localhost:8080"];
 w.notifyExpiry = true;
-w.parse(JSON.stringify({ servers: [{ server: stored[0], expired: false }] }), NOW, false);
+w.parse(JSON.stringify({ servers: [{ server: stored[0], expired: false }] }), NOW, false, 1);
 check("only missing visible servers are dimmed alongside a healthy session",
   w.sessionState === "ok" && w.loggedOutServers(stored).join() === stored[1]);
-w.parse('{"servers":[]}', NOW + 1, false);
+w.parse('{"servers":[]}', NOW + 1, false, 2);
 check("remembered rows do not count as sessions or send notifications",
   w.sessionState === "none" && w.loggedOutServers(stored).length === 2 &&
-  w.calls.every(call => call === "sync-menu"));
+  w.calls.length === 2 && w.calls[1] === "sync-menu");
+check("the widget passes the poll start time with observed addresses",
+  w.calls[0] === 'sync-menu --seen ["' + stored[0] + '"] --seen-at ' + NOW);
 w.showLocalhost = true;
 check("remembered localhost follows the setting", w.loggedOutServers(stored).length === 3);
 w = widget(true);
@@ -332,10 +334,21 @@ const offlineDoc = JSON.stringify({
     { server: "https://two.example.com", credentialId: "crd_new", expired: false, expiring: false, expiresAt: "2099-01-01T00:00:00Z" },
   ],
 });
+// Two commands can start in the same millisecond.
+w = widget(false);
+w.parse('{"servers":[]}', 1000, false, 2);
+w.parse(verifyDoc, 1000, true, 1);
+check("a late Verify after logout cannot restore sessions or queue another sync",
+  w.servers.length === 0 && w.sessionState === "none" && w.calls.length === 1);
+w = widget(false);
+w.parse('{}', 1500, false, 2);
+w.parse(verifyDoc, 1000, true, 1);
+check("an incomplete status keeps the panel unavailable even after a late Verify",
+  w.sessionState === "unavailable" && w.servers.length === 0);
 // Order A: newer offline read completes first, older Verify completes second.
 w = widget(false);
-w.parse(offlineDoc, 1500, false);
-w.parse(verifyDoc, 1000, true);
+w.parse(offlineDoc, 1500, false, 2);
+w.parse(verifyDoc, 1000, true, 1);
 check("parse() order A (offline first, Verify second): keeps newer renewal snapshot and merges probe on matching server+credential",
   w.statusStartedMs === 1500
   && w.servers[0].probe && w.servers[0].probe.state === "valid"
@@ -344,8 +357,8 @@ check("parse() order A (offline first, Verify second): keeps newer renewal snaps
   JSON.stringify(w.servers));
 // Order B: older Verify completes first, newer offline read completes second.
 w = widget(false);
-w.parse(verifyDoc, 1000, true);
-w.parse(offlineDoc, 1500, false);
+w.parse(verifyDoc, 1000, true, 1);
+w.parse(offlineDoc, 1500, false, 2);
 check("parse() order B (Verify first, newer offline second): keeps probe on matching server+credential and applies newer renewal snapshot",
   w.statusStartedMs === 1500
   && w.servers[0].probe && w.servers[0].probe.state === "valid"
