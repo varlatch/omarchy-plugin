@@ -64,7 +64,7 @@ w.showLocalhost = true;
 check("remembered localhost follows the setting", w.loggedOutServers(stored).length === 3);
 w = widget(true);
 check("a missing remoteRenewal means the defaults",
-  JSON.stringify(w.renewalFields(undefined)) === JSON.stringify({ enrolled: false, disabled: false, pending: null, lastOutcome: null, retryAfter: null, chainEndPending: false }));
+  JSON.stringify(w.renewalFields(undefined)) === JSON.stringify({ enrolled: false, disabled: false, pending: null, lastOutcome: null, retryAfter: null, chainEndPending: false, canAsk: null }));
 check("empty lastOutcome in status normalizes to null",
   w.renewalFields({ enrolled: true, lastOutcome: "", retryAfter: "" }).lastOutcome === null);
 w.considerRenewals([server({ state: "warning" }, undefined)], NOW);
@@ -426,6 +426,9 @@ check("disabled server: toggle is off and disabled, note says sign in again, ask
   && panel.switchLine(row({ enrolled: true, disabled: true }), {}) === "Turned off for this session. Sign in again to turn it on."
   && panel.canAskRemote(row({ enrolled: true, disabled: true }), false, false) === false
   && panel.canAskRemote(row({ enrolled: true, disabled: false }), false, false) === true);
+check("ask on phone stays, however long ago the session ended, until the server says it can no longer ask",
+  [undefined, true, false].map((canAsk) => panel.canAskRemote(row({ enrolled: true, canAsk }, { expired: true, state: "expired" }), false, false)).join() === "true,true,false"
+  && panel.canAskRemote(row({ enrolled: true, canAsk: false, lastOutcome: "denied" }), false, false) === false);
 check("expired disabled server keeps the disabled switch row and sign-in note (toggle unavailable)",
   panel.switchRowVisible(row({ enrolled: true, disabled: true }, { expired: true, state: "expired" })) === true
   && panel.switchEnabled(row({ enrolled: true, disabled: true }, { expired: true, state: "expired" })) === false

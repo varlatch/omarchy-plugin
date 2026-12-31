@@ -1242,6 +1242,10 @@ rr_status false false "$(jq -c '.lastOutcome = "refused" | .retryAfter = "2099-0
 check "before retryAfter: not asked, the time is shown" "[ \"\$(renews)\" = 0 ] && calls | grep -q 'You can ask again for vl.example.com after '" "$(calls)"
 "$H" sync-menu
 check "the menu's ask on phone shows the time" "menu_has '.[\"varlatch.rrask0\"].description | test(\"after \")'" "$(menu_json | jq -c 'with_entries(select(.key | startswith("varlatch.rr")))')"
+for can in true false; do
+  rr_status false true "$(jq -c --argjson can "$can" '.canAsk = $can' <<<"$RR_ON")"; "$H" sync-menu
+  check "session ended, the server says canAsk $can: in the menu only when it can" "menu_has 'has(\"varlatch.rrask0\") == $can'" "$(menu_json | jq -c 'with_entries(select(.key | startswith("varlatch.rr")))')"
+done
 rr_status false false "$(jq -c '.lastOutcome = "denied" | .retryAfter = "2020-01-01T00:00:00Z"' <<<"$RR_ON")"
 : > "$T/calls.log"; FAKE_RENEW=approve "$H" renew-remote "$SRV"
 check "after retryAfter, or after any answer by hand: asks" "[ \"\$(renews)\" = 1 ]" "$(calls)"

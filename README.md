@@ -208,8 +208,10 @@ older CLI.
 - **After an answer it never asks again on its own** for that session: the
   row says what happened (denied, expired, cancelled, refused and why, or
   that you need to sign in again) and offers **ask on phone**, which asks
-  again. When the server says when you may ask again, the button waits until
-  then and shows the time. **renew** still signs in at this machine.
+  again.
+- **ask on phone** is there once the session is about to end or has ended,
+  for as long as the server lets this computer ask. When the server says when
+  you may ask again, the button waits until then and shows the time. **renew** still signs in at this machine.
 - A request left waiting when the widget starts is seen through.
 - **Finishing sign-out when the server is reachable**: after signing out or
   in again while the server could not be reached, the CLI still has to end
