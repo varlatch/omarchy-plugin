@@ -1,6 +1,9 @@
 # Changelog
 
-## Unreleased
+## 0.9.0 (2026-12-31)
+
+Needs Varlatch CLI and server 0.75.0 or newer to know when a computer can no
+longer ask.
 
 - **Ask on phone goes away once this computer can no longer ask**, so only
   signing in is left. The server decides that, not the clock: a remembered
