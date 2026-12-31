@@ -437,7 +437,7 @@ Panel {
   function canAskRemote(m, waiting, confirming) {
     var rr = m && m.remoteRenewal
     return !!(rr && rr.enrolled && !rr.disabled && !waiting && !confirming && !rr.chainEndPending
-      && (rr.lastOutcome !== null || m.expired === true || m.state === "warning"))
+      && rr.canAsk !== false && (rr.lastOutcome !== null || m.expired === true || m.state === "warning"))
   }
   function switchRowVisible(m) {
     return !!(m && (m.expired !== true || (m.remoteRenewal && m.remoteRenewal.disabled === true)))
@@ -1359,7 +1359,7 @@ Panel {
             Column {
               id: rrBlock
               readonly property var m: sessionRow.modelData
-              readonly property var rr: m.remoteRenewal || ({ enrolled: false, disabled: false, pending: null, lastOutcome: null, retryAfter: null, chainEndPending: false })
+              readonly property var rr: m.remoteRenewal || ({ enrolled: false, disabled: false, pending: null, lastOutcome: null, retryAfter: null, chainEndPending: false, canAsk: null })
               readonly property var rec: root.renewalRecord(m.server)
               readonly property var run: rec.run || null
               readonly property var effPending: root.effectivePending(m, rec, root.seenPendingOf(m.server), root.statusStartedMs)

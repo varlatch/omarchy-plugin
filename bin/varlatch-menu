@@ -2433,7 +2433,7 @@ if ver.get("remoteRenewal") is True and not cli_missing:
             if ver.get("remoteRenewalCancel") is True:
                 entries.append((f"varlatch.rrcancel{i}", {"icon": "", "label": "Cancel the renewal request" + on,
                     "action": helper("renew-cancel", s["server"])}))
-        elif rr.get("enrolled") and not disabled and not rr.get("chainEndPending") and (rr.get("lastOutcome") or s.get("expiring") or s.get("expired")):
+        elif rr.get("enrolled") and not disabled and not rr.get("chainEndPending") and rr.get("canAsk") is not False and (rr.get("lastOutcome") or s.get("expiring") or s.get("expired")):
             later = clock(rr.get("retryAfter"))
             entries.append((f"varlatch.rrask{i}", {"icon": "", "label": "Ask on phone" + on,
                 "description": f"{h} · after {later.astimezone().strftime('%H:%M')}" if later

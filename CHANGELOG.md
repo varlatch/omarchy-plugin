@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- **Ask on phone goes away once this computer can no longer ask**, so only
+  signing in is left. The server decides that, not the clock: a remembered
+  computer that was off for weeks can still ask (Varlatch CLI with `canAsk`
+  in `status --json`).
+
 ## 0.8.0 (2026-12-16)
 
 - Logged-out servers stay in the panel and menu across restarts. Log in

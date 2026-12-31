@@ -262,7 +262,9 @@ BarWidget {
       pending: r.pending && typeof r.pending === "object" ? r.pending : null,
       lastOutcome: typeof r.lastOutcome === "string" && r.lastOutcome !== "" ? r.lastOutcome : null,
       retryAfter: typeof r.retryAfter === "string" && r.retryAfter !== "" ? r.retryAfter : null,
-      chainEndPending: r.chainEndPending === true
+      chainEndPending: r.chainEndPending === true,
+      // What the server said when it last refused this session; null until then.
+      canAsk: typeof r.canAsk === "boolean" ? r.canAsk : null
     }
   }
 
